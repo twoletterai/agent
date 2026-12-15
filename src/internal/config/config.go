@@ -6,6 +6,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -81,8 +83,74 @@ func Load(path string) (*Config, error) {
 		c.Files[i].Path = rel(c.Files[i].Path)
 	}
 
+	if err := c.applyEnv(os.LookupEnv); err != nil {
+		return nil, err
+	}
+
 	c.Token = os.Getenv(c.TokenEnv)
 	return c, c.validate()
+}
+
+// Environment variables that override settings from the file. Paths given
+// this way are relative to the working directory, not the config file.
+const (
+	EnvListen       = "AGENT_LISTEN"
+	EnvModel        = "AGENT_MODEL"
+	EnvEffort       = "AGENT_EFFORT"
+	EnvMaxTokens    = "AGENT_MAX_TOKENS"
+	EnvMaxSteps     = "AGENT_MAX_STEPS"
+	EnvSystemPrompt = "AGENT_SYSTEM_PROMPT"
+	EnvMemoryDir    = "AGENT_MEMORY_DIR"
+	EnvToolsDir     = "AGENT_TOOLS_DIR"
+	EnvToolsEnabled = "AGENT_TOOLS_ENABLED" // comma-separated; set but empty enables none
+)
+
+// applyEnv overrides settings with the AGENT_* variables that are set. The
+// file allowlist is deliberately not overridable: it is a list of paths with
+// permissions, and belongs in a reviewed file.
+func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
+	str := func(name string, dst *string) {
+		if v, ok := lookup(name); ok && v != "" {
+			*dst = v
+		}
+	}
+	num := func(name string, dst *int64) error {
+		v, ok := lookup(name)
+		if !ok || v == "" {
+			return nil
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return fmt.Errorf("%s must be a whole number, not %q", name, v)
+		}
+		*dst = n
+		return nil
+	}
+
+	str(EnvListen, &c.Listen)
+	str(EnvModel, &c.Model)
+	str(EnvEffort, &c.Effort)
+	str(EnvSystemPrompt, &c.SystemPrompt)
+	str(EnvMemoryDir, &c.MemoryDir)
+	str(EnvToolsDir, &c.Tools.Dir)
+	if err := num(EnvMaxTokens, &c.MaxTokens); err != nil {
+		return err
+	}
+	steps := int64(c.MaxSteps)
+	if err := num(EnvMaxSteps, &steps); err != nil {
+		return err
+	}
+	c.MaxSteps = int(steps)
+
+	if v, ok := lookup(EnvToolsEnabled); ok {
+		c.Tools.Enabled = nil
+		for _, name := range strings.Split(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				c.Tools.Enabled = append(c.Tools.Enabled, name)
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Config) validate() error {

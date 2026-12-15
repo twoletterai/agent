@@ -28,6 +28,13 @@ services:
     environment:
       AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN to a client token}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY}
+      # Settings from docker/agent.yaml can be overridden here:
+      # AGENT_MODEL: claude-opus-5-5
+      # AGENT_EFFORT: high              # low | medium | high | xhigh | max
+      # AGENT_MAX_TOKENS: "64000"
+      # AGENT_MAX_STEPS: "50"
+      # AGENT_TOOLS_ENABLED: hostinfo   # comma-separated
+      # AGENT_SYSTEM_PROMPT: "You manage the build server."
       # Secrets for tool packages go here too, e.g. for the s3 template:
       # AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       # AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}

@@ -72,6 +72,31 @@ To build the image on its own:
 docker build -f docker/Dockerfile -t twoletterai/agent .
 ```
 
+## Configuration
+
+Settings come from `agent.yaml` (see `agent.example.yaml`). These
+environment variables override the file when set:
+
+| Variable | Setting |
+|---|---|
+| `AGENT_LISTEN` | `listen` |
+| `AGENT_MODEL` | `model` |
+| `AGENT_EFFORT` | `effort` (`low`, `medium`, `high`, `xhigh`, `max`) |
+| `AGENT_MAX_TOKENS` | `max_tokens` |
+| `AGENT_MAX_STEPS` | `max_steps` |
+| `AGENT_SYSTEM_PROMPT` | `system_prompt` |
+| `AGENT_MEMORY_DIR` | `memory_dir` |
+| `AGENT_TOOLS_DIR` | `tools.dir` |
+| `AGENT_TOOLS_ENABLED` | `tools.enabled`, comma-separated; set but empty enables none |
+
+Paths given this way are relative to the working directory. The file
+allowlist (`files:`) can only be set in the file, so what the agent can
+reach stays in one reviewed place.
+
+Secrets are only ever read from the environment: the client token from
+`AGENT_TOKEN` (the name is set by `token_env`), the Claude API key from
+`ANTHROPIC_API_KEY`, and each tool package's declared `secrets`.
+
 ## How it fits together
 
 ```
