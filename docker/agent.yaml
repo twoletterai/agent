@@ -6,9 +6,18 @@
 listen: 0.0.0.0:7700
 token_env: AGENT_TOKEN
 
-model: claude-opus-5-5
-effort: high
-max_tokens: 64000
+models:
+  - name: opus
+    provider: anthropic
+    model: claude-opus-5-5
+    effort: high
+  # A local model server running beside the agent, e.g. llama-server in
+  # docker-compose.yaml:
+  # - name: local
+  #   provider: openai
+  #   model: local
+  #   base_url: http://llama:8080/v1
+default_model: opus
 max_steps: 50
 
 memory_dir: /data/memory

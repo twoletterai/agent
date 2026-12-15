@@ -21,12 +21,14 @@ type Event struct {
 	Input     json.RawMessage `json:"input,omitempty"` // tool_call
 	IsError   bool            `json:"is_error,omitempty"`
 	Reason    string          `json:"reason,omitempty"` // turn_end, ack
+	Model     string          `json:"model,omitempty"`  // turn_start, model, ack
 }
 
 // Event types.
 const (
 	EvAck        = "ack"         // a client message was accepted; Reason says how it will be applied
-	EvTurnStart  = "turn_start"  // the agent started working
+	EvTurnStart  = "turn_start"  // the agent started working; Model says which model
+	EvModel      = "model"       // the session switched to Model
 	EvTextDelta  = "text_delta"  // streamed model text
 	EvToolCall   = "tool_call"   // the model called a tool
 	EvToolResult = "tool_result" // a tool finished

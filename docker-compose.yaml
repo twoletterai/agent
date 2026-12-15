@@ -29,9 +29,7 @@ services:
       AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN to a client token}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY}
       # Settings from docker/agent.yaml can be overridden here:
-      # AGENT_MODEL: claude-opus-5-5
-      # AGENT_EFFORT: high              # low | medium | high | xhigh | max
-      # AGENT_MAX_TOKENS: "64000"
+      # AGENT_MODEL: opus               # the default model, by name
       # AGENT_MAX_STEPS: "50"
       # AGENT_TOOLS_ENABLED: hostinfo   # comma-separated
       # AGENT_SYSTEM_PROMPT: "You manage the build server."

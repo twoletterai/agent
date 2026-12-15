@@ -6,6 +6,7 @@
 //	/i text       interrupt and handle this instead
 //	/q text       queue for after the current turn
 //	/stop         interrupt without a new message
+//	/model NAME   use this model from your next message on
 //	/quit         exit
 package main
 
@@ -31,6 +32,7 @@ func main() {
 	id := flag.String("session", "main", "session id (created if new)")
 	since := flag.Int64("since", 0, "replay events after this seq")
 	verbose := flag.Bool("v", false, "show full tool inputs and results")
+	model := flag.String("model", "", "model to use (default: the session's current model)")
 	flag.Parse()
 
 	u, err := url.Parse(*addr)
@@ -38,7 +40,11 @@ func main() {
 		fail(err)
 	}
 	u.Path = "/v1/sessions/" + url.PathEscape(*id) + "/ws"
-	u.RawQuery = "since=" + strconv.FormatInt(*since, 10)
+	q := url.Values{"since": {strconv.FormatInt(*since, 10)}}
+	if *model != "" {
+		q.Set("model", *model)
+	}
+	u.RawQuery = q.Encode()
 
 	hdr := http.Header{}
 	if tok := os.Getenv("AGENT_TOKEN"); tok != "" {
@@ -79,6 +85,10 @@ func main() {
 		n++
 		msg := map[string]string{"type": "message", "id": "c" + strconv.Itoa(n), "mode": "steer", "text": line}
 		switch {
+		case strings.HasPrefix(line, "/model "):
+			*model = strings.TrimSpace(line[7:])
+			fmt.Fprintf(os.Stderr, "[next message will use model %s]\n", *model)
+			continue
 		case line == "/quit":
 			conn.Close(websocket.StatusNormalClosure, "")
 			return
@@ -88,6 +98,9 @@ func main() {
 			msg["mode"], msg["text"] = "interrupt", line[3:]
 		case strings.HasPrefix(line, "/q "):
 			msg["mode"], msg["text"] = "queue", line[3:]
+		}
+		if *model != "" && msg["type"] == "message" {
+			msg["model"] = *model
 		}
 		if err := wsjson.Write(ctx, conn, msg); err != nil {
 			fail(err)
@@ -99,11 +112,13 @@ func show(ev map[string]any, verbose bool) {
 	s := func(k string) string { v, _ := ev[k].(string); return v }
 	switch s("type") {
 	case "hello":
-		fmt.Fprintf(os.Stderr, "[connected to session %s]\n", s("session"))
+		fmt.Fprintf(os.Stderr, "[connected to session %s, model %s; available: %v]\n", s("session"), s("model"), ev["models"])
+	case "model":
+		fmt.Fprintf(os.Stderr, "\n[switched to model %s]\n", s("model"))
 	case "text_delta":
 		fmt.Print(s("text"))
 	case "turn_start":
-		fmt.Println()
+		fmt.Fprintf(os.Stderr, "\n[%s]\n", s("model"))
 	case "turn_end":
 		fmt.Fprintf(os.Stderr, "\n[turn %s]\n", s("reason"))
 	case "ack":

@@ -2,8 +2,10 @@
 //
 //	GET  /healthz
 //	GET  /v1/tools                        names and descriptions of the model's tools
-//	POST /v1/sessions                     create a session -> {"id": ...}
+//	GET  /v1/models                       the models clients may choose from
+//	POST /v1/sessions                     create a session; body {"model": ...} optional -> {"id", "model"}
 //	GET  /v1/sessions/{id}/ws?since=N     WebSocket: send Inputs, receive Events
+//	                                      (&model=NAME picks the model of a new session)
 //	POST /v1/sessions/{id}/input          send one Input -> its ack Event
 //	GET  /v1/sessions/{id}/events?since=N events after seq N
 //
@@ -24,16 +26,18 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/twoletterai/agent/src/internal/llm"
 	"github.com/twoletterai/agent/src/internal/session"
 	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // Server routes requests to sessions.
 type Server struct {
-	Hub   *session.Hub
-	Tools *tools.Registry
-	Token string
-	Log   *slog.Logger
+	Hub    *session.Hub
+	Tools  *tools.Registry
+	Models *llm.Models
+	Token  string
+	Log    *slog.Logger
 }
 
 // Handler returns the HTTP handler.
@@ -41,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /v1/tools", s.auth(s.listTools))
+	mux.HandleFunc("GET /v1/models", s.auth(s.listModels))
 	mux.HandleFunc("POST /v1/sessions", s.auth(s.createSession))
 	mux.HandleFunc("GET /v1/sessions/{id}/ws", s.auth(s.websocket))
 	mux.HandleFunc("POST /v1/sessions/{id}/input", s.auth(s.input))
@@ -87,12 +92,30 @@ func (s *Server) listTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"default": s.Models.Default(), "models": s.Models.List()})
+}
+
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 201, map[string]string{"id": s.Hub.Create().ID})
+	var body struct {
+		Model string `json:"model"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+			http.Error(w, "bad JSON: "+err.Error(), 400)
+			return
+		}
+	}
+	sess, err := s.Hub.Create(body.Model)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, 201, map[string]string{"id": sess.ID, "model": sess.Model()})
 }
 
 func (s *Server) input(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.Hub.Get(r.PathValue("id"), true)
+	sess, err := s.Hub.Get(r.PathValue("id"), true, "")
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
@@ -111,7 +134,7 @@ func (s *Server) input(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.Hub.Get(r.PathValue("id"), false)
+	sess, err := s.Hub.Get(r.PathValue("id"), false, "")
 	if err != nil {
 		http.Error(w, err.Error(), 404)
 		return
@@ -123,7 +146,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 // client's inputs to the session, both at once. Inputs can arrive at any
 // time; the session decides how to fold them in (see session.Input).
 func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.Hub.Get(r.PathValue("id"), true)
+	sess, err := s.Hub.Get(r.PathValue("id"), true, r.URL.Query().Get("model"))
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
@@ -160,7 +183,7 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	backlog, ch, unsubscribe := sess.Log.Subscribe(since(r))
 	defer unsubscribe()
 
-	if err := wsjson.Write(ctx, conn, map[string]any{"type": "hello", "session": sess.ID}); err != nil {
+	if err := wsjson.Write(ctx, conn, map[string]any{"type": "hello", "session": sess.ID, "model": sess.Model(), "models": s.Models.Names()}); err != nil {
 		return
 	}
 	for _, e := range backlog {

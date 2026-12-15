@@ -80,9 +80,7 @@ environment variables override the file when set:
 | Variable | Setting |
 |---|---|
 | `AGENT_LISTEN` | `listen` |
-| `AGENT_MODEL` | `model` |
-| `AGENT_EFFORT` | `effort` (`low`, `medium`, `high`, `xhigh`, `max`) |
-| `AGENT_MAX_TOKENS` | `max_tokens` |
+| `AGENT_MODEL` | `default_model` (a model's name) |
 | `AGENT_MAX_STEPS` | `max_steps` |
 | `AGENT_SYSTEM_PROMPT` | `system_prompt` |
 | `AGENT_MEMORY_DIR` | `memory_dir` |
@@ -90,8 +88,8 @@ environment variables override the file when set:
 | `AGENT_TOOLS_ENABLED` | `tools.enabled`, comma-separated; set but empty enables none |
 
 Paths given this way are relative to the working directory. The file
-allowlist (`files:`) can only be set in the file, so what the agent can
-reach stays in one reviewed place.
+allowlist (`files:`) and the model list (`models:`) can only be set in the
+file, so what the agent can reach stays in one reviewed place.
 
 Secrets are only ever read from the environment: the client token from
 `AGENT_TOKEN` (the name is set by `token_env`), the Claude API key from
@@ -100,7 +98,7 @@ Secrets are only ever read from the environment: the client token from
 ## How it fits together
 
 ```
-client ──WebSocket──▶ server ──▶ session ──▶ Claude API (streaming)
+client ──WebSocket──▶ server ──▶ session ──▶ model (Claude API, or a local / OpenAI-compatible server)
                                     │
                                     ├── built-in tools: files (allowlist), memory
                                     └── tool packages ──stdio MCP──▶ tool processes
@@ -114,6 +112,7 @@ client ──WebSocket──▶ server ──▶ session ──▶ Claude API (s
   only reach paths under `files:` in the config, checked after following
   symlinks, with write access per root. `memory_*` tools manage the agent's
   own notes; `MEMORY.md` is loaded into every new session.
+- **Models** (`src/internal/llm`): see below.
 - **Tool packages** (`src/internal/toolpkg`): see below.
 
 ## Protocol
@@ -124,26 +123,31 @@ if new). Send JSON inputs; receive JSON events.
 ```jsonc
 // client → agent
 {"type":"message", "id":"c1", "text":"...", "mode":"steer"}   // or "interrupt", "queue"
-{"type":"interrupt", "id":"c2"}
+{"type":"message", "id":"c2", "text":"...", "model":"local"}  // switch model (optional)
+{"type":"interrupt", "id":"c3"}
 
 // agent → client (every event has seq and time)
 {"seq":1, "type":"ack", "id":"c1", "reason":"starting"}   // or at_checkpoint, interrupting, queued
-{"seq":2, "type":"turn_start"}
+{"seq":2, "type":"turn_start", "model":"opus"}
 {"seq":3, "type":"text_delta", "text":"Let me look"}
 {"seq":4, "type":"tool_call", "name":"read_file", "tool_use_id":"toolu_...", "input":{...}}
 {"seq":5, "type":"tool_result", "name":"read_file", "tool_use_id":"toolu_...", "text":"...", "is_error":false}
 {"seq":6, "type":"steered", "text":"1 message(s)"}
 {"seq":7, "type":"turn_end", "reason":"done"}             // or interrupted, error, refusal, max_steps
+{"seq":8, "type":"model", "model":"local"}                // the session switched model
 ```
+
+`?model=NAME` on the WebSocket URL picks the model of a new session.
 
 Plain HTTP works too, for clients that only need to send a command or check
 the latest output:
 
 ```
-POST /v1/sessions                     create a session -> {"id": ...}
+POST /v1/sessions                     create a session; body {"model": ...} optional -> {"id", "model"}
 POST /v1/sessions/{id}/input          send one input -> its ack event
 GET  /v1/sessions/{id}/events?since=N events after seq N
 GET  /v1/tools                        the tools the model can call
+GET  /v1/models                       the models clients may choose from, and the default
 GET  /healthz
 ```
 
@@ -196,12 +200,49 @@ template for wrapping an existing S3 MCP server.
 - File access is limited to the allowlist, checked after following symlinks.
 - Tool inputs are checked against the tool's schema before a tool runs.
 
-## Model settings
+## Models
 
-The agent uses `claude-opus-5-5` at effort `high` by default (set `model`
-and `effort` in `agent.yaml`). Requests turn on the API's server-side
-refusal fallback (`fallbacks: "default"`, a beta), so a request the model
-declines on policy grounds is retried on a fallback model in the same call.
+`models:` in `agent.yaml` lists the models this agent may use. Clients pick
+one by name when they create a session, or in any message; `default_model`
+is used otherwise.
+
+```yaml
+models:
+  - name: opus
+    provider: anthropic          # Claude
+    model: claude-opus-5-5
+    effort: high
+  - name: local
+    provider: openai             # anything speaking OpenAI Chat Completions
+    model: qwen3
+    base_url: http://127.0.0.1:8080/v1
+default_model: opus
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | What clients use to pick the model |
+| `provider` | `anthropic` or `openai` |
+| `model` | The provider's id for the model |
+| `base_url` | API address; required for `openai`, optional for `anthropic` |
+| `api_key_env` | Environment variable holding the API key. `anthropic` defaults to `ANTHROPIC_API_KEY` or an `ant auth login` profile; local servers usually need none |
+| `max_tokens` | Cap per response (default 64000 for `anthropic`, 8192 for `openai`) |
+| `effort` | `anthropic` only: `low`, `medium`, `high`, `xhigh` or `max` |
+| `refusal_fallback` | `anthropic` only, default `true`: if the model declines on policy grounds, the API retries on a fallback model in the same call (a beta) |
+
+A model named in a message is used from the moment the agent reads that
+message: a steer message switches at the next checkpoint, an interrupt or
+queued message at the start of its turn. The choice sticks until another
+message names a different model. Conversations are kept in a
+provider-neutral form, so one session can move between Claude and a local
+model; Claude's thinking blocks are kept and sent back to Claude unchanged.
+
+Each provider is one file in `src/internal/llm`: `anthropic.go` uses the
+Anthropic Go SDK; `openai.go` is plain HTTP and server-sent events, and
+works with llama.cpp's `llama-server` (start it with `--jinja` for tool
+calls), Ollama (`http://127.0.0.1:11434/v1`), vLLM and LM Studio. Local
+models are less reliable than Claude at multi-step tool use; pick one
+trained for tool calling.
 
 ## Not done yet
 

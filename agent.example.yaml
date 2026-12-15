@@ -1,20 +1,37 @@
 # Copy to agent.yaml and edit. Relative paths are relative to this file.
 #
 # Environment variables override these settings when set:
-#   AGENT_LISTEN, AGENT_MODEL, AGENT_EFFORT, AGENT_MAX_TOKENS,
-#   AGENT_MAX_STEPS, AGENT_SYSTEM_PROMPT, AGENT_MEMORY_DIR, AGENT_TOOLS_DIR,
+#   AGENT_LISTEN, AGENT_MODEL (the default model's name), AGENT_MAX_STEPS,
+#   AGENT_SYSTEM_PROMPT, AGENT_MEMORY_DIR, AGENT_TOOLS_DIR,
 #   AGENT_TOOLS_ENABLED (comma-separated; set but empty enables none)
-# The file allowlist (files:) can only be set here.
+# The file allowlist (files:) and the model list can only be set here.
 
 # Local only by default. To listen on other interfaces you must set a client
 # token in the environment variable named by token_env.
 listen: 127.0.0.1:7700
 token_env: AGENT_TOKEN
 
-model: claude-opus-5-5
-effort: high          # low | medium | high | xhigh | max
-max_tokens: 64000     # per model call
-max_steps: 50         # model calls per turn
+# Models this agent may use. A client picks one by name, per session or
+# per message; otherwise default_model is used. API keys come from the
+# environment, never from this file.
+models:
+  - name: opus
+    provider: anthropic           # Claude, through the Anthropic API
+    model: claude-opus-5-5
+    effort: high                  # low | medium | high | xhigh | max
+    max_tokens: 64000             # per model call
+    # api_key_env: ANTHROPIC_API_KEY   # default; or sign in with `ant auth login`
+
+  # Any server speaking OpenAI Chat Completions. Uncomment to use one.
+  # - name: local
+  #   provider: openai
+  #   model: qwen3                          # the name the server knows it by
+  #   base_url: http://127.0.0.1:8080/v1    # llama-server; Ollama: http://127.0.0.1:11434/v1
+  #   max_tokens: 8192
+  #   # api_key_env: OPENAI_API_KEY         # only if the server needs a key
+
+default_model: opus
+max_steps: 50                     # model calls per turn
 
 # Extra instructions added to the system prompt.
 system_prompt: ""

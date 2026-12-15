@@ -103,16 +103,16 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 		log.Info("tool package loaded", "package", p.Name, "kind", p.Kind, "tools", len(ts))
 	}
 
+	models, err := llm.NewModels(cfg.Models, cfg.DefaultModel)
+	if err != nil {
+		return err
+	}
+
 	agent := &session.Agent{
-		Model: llm.New(),
-		Tools: reg,
-		Config: session.Config{
-			Model:     cfg.Model,
-			Effort:    cfg.Effort,
-			MaxTokens: cfg.MaxTokens,
-			MaxSteps:  cfg.MaxSteps,
-		},
-		System: func() string { return systemPrompt(cfg, mem, fsys, pkgs) },
+		Models:   models,
+		Tools:    reg,
+		MaxSteps: cfg.MaxSteps,
+		System:   func() string { return systemPrompt(cfg, mem, fsys, pkgs) },
 	}
 	hub := session.NewHub(agent)
 	defer hub.Close()
@@ -122,7 +122,7 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           (&server.Server{Hub: hub, Tools: reg, Token: cfg.Token, Log: log}).Handler(),
+		Handler:           (&server.Server{Hub: hub, Tools: reg, Models: models, Token: cfg.Token, Log: log}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -131,7 +131,7 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 		defer cancel()
 		srv.Shutdown(shutdown)
 	}()
-	log.Info("listening", "addr", cfg.Listen, "model", cfg.Model, "tools", len(reg.List()))
+	log.Info("listening", "addr", cfg.Listen, "models", models.Names(), "default_model", models.Default(), "tools", len(reg.List()))
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

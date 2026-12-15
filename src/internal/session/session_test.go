@@ -8,21 +8,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
-
+	"github.com/twoletterai/agent/src/internal/llm"
 	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // fakeModel replays scripted responses and records each request's messages.
 type fakeModel struct {
 	mu        sync.Mutex
-	responses []string // BetaMessage JSON
+	responses []*llm.Response
 	requests  [][]byte // marshalled Messages of each request
-	block     chan struct{}
 }
 
-func (f *fakeModel) Stream(ctx context.Context, p anthropic.BetaMessageNewParams, onText func(string)) (*anthropic.BetaMessage, error) {
-	b, _ := json.Marshal(p.Messages)
+func (f *fakeModel) Stream(ctx context.Context, req llm.Request, onText func(string)) (*llm.Response, error) {
+	b, _ := json.Marshal(req.Messages)
 	f.mu.Lock()
 	f.requests = append(f.requests, b)
 	if len(f.responses) == 0 {
@@ -34,12 +32,8 @@ func (f *fakeModel) Stream(ctx context.Context, p anthropic.BetaMessageNewParams
 	r := f.responses[0]
 	f.responses = f.responses[1:]
 	f.mu.Unlock()
-	var m anthropic.BetaMessage
-	if err := json.Unmarshal([]byte(r), &m); err != nil {
-		return nil, err
-	}
 	onText("x")
-	return &m, nil
+	return r, nil
 }
 
 func (f *fakeModel) request(i int) string {
@@ -48,12 +42,20 @@ func (f *fakeModel) request(i int) string {
 	return string(f.requests[i])
 }
 
-func textMsg(t string) string {
-	return `{"id":"m","type":"message","role":"assistant","model":"x","stop_reason":"end_turn","content":[{"type":"text","text":"` + t + `"}],"usage":{}}`
+func (f *fakeModel) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
 }
 
-func toolMsg(id, name, input string) string {
-	return `{"id":"m","type":"message","role":"assistant","model":"x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"` + id + `","name":"` + name + `","input":` + input + `}],"usage":{}}`
+func textMsg(t string) *llm.Response {
+	return &llm.Response{StopReason: llm.StopEnd, Message: llm.Message{Role: llm.RoleAssistant,
+		Blocks: []llm.Block{{Type: llm.BlockText, Text: t}}}}
+}
+
+func toolMsg(id, name, input string) *llm.Response {
+	return &llm.Response{StopReason: llm.StopToolUse, Message: llm.Message{Role: llm.RoleAssistant,
+		Blocks: []llm.Block{{Type: llm.BlockToolUse, ToolUseID: id, ToolName: name, Input: json.RawMessage(input)}}}}
 }
 
 // gateTool blocks until released or cancelled.
@@ -75,10 +77,17 @@ func (g *gateTool) Call(ctx context.Context, _ json.RawMessage) (string, error) 
 	}
 }
 
+func testAgent(reg *tools.Registry, models ...*llm.Model) *Agent {
+	return &Agent{Models: llm.NewModelsFrom(models[0].Name, models...), Tools: reg, MaxSteps: 10, System: func() string { return "sys" }}
+}
+
 func newTestSession(t *testing.T, m *fakeModel, ts ...tools.Tool) *Session {
 	reg := tools.NewRegistry()
 	reg.Add(ts...)
-	s := New("t", &Agent{Model: m, Tools: reg, Config: Config{Model: "x", Effort: "high", MaxTokens: 1000, MaxSteps: 10}, System: func() string { return "sys" }})
+	s, err := New("t", testAgent(reg, &llm.Model{ModelConfig: llm.ModelConfig{Name: "fake"}, Provider: m}), "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(s.Close)
 	return s
 }
@@ -102,7 +111,7 @@ func waitFor(t *testing.T, s *Session, typ, reason string) Event {
 
 func TestSteerArrivesAtCheckpoint(t *testing.T) {
 	gate := &gateTool{started: make(chan struct{}), release: make(chan struct{})}
-	m := &fakeModel{responses: []string{toolMsg("t1", "gate", `{}`), textMsg("ok")}}
+	m := &fakeModel{responses: []*llm.Response{toolMsg("t1", "gate", `{}`), textMsg("ok")}}
 	s := newTestSession(t, m, gate)
 
 	s.Submit(Input{Type: "message", Text: "do the thing"})
@@ -129,7 +138,7 @@ func TestSteerArrivesAtCheckpoint(t *testing.T) {
 
 func TestInterruptDuringToolStartsNewTurn(t *testing.T) {
 	gate := &gateTool{started: make(chan struct{}), release: make(chan struct{})}
-	m := &fakeModel{responses: []string{toolMsg("t1", "gate", `{}`), textMsg("switched")}}
+	m := &fakeModel{responses: []*llm.Response{toolMsg("t1", "gate", `{}`), textMsg("switched")}}
 	s := newTestSession(t, m, gate)
 
 	s.Submit(Input{Type: "message", Text: "long job"})
@@ -154,7 +163,7 @@ func TestInterruptDuringGenerationDropsPartial(t *testing.T) {
 	waitFor(t, s, EvTurnEnd, "interrupted")
 
 	m.mu.Lock()
-	m.responses = []string{textMsg("ok")}
+	m.responses = []*llm.Response{textMsg("ok")}
 	m.mu.Unlock()
 	s.Submit(Input{Type: "message", Text: "second"})
 	waitFor(t, s, EvTurnEnd, "done")
@@ -170,7 +179,7 @@ func TestInterruptDuringGenerationDropsPartial(t *testing.T) {
 
 func TestQueueWaitsForTurn(t *testing.T) {
 	gate := &gateTool{started: make(chan struct{}), release: make(chan struct{})}
-	m := &fakeModel{responses: []string{toolMsg("t1", "gate", `{}`), textMsg("one"), textMsg("two")}}
+	m := &fakeModel{responses: []*llm.Response{toolMsg("t1", "gate", `{}`), textMsg("one"), textMsg("two")}}
 	s := newTestSession(t, m, gate)
 
 	s.Submit(Input{Type: "message", Text: "first"})
@@ -185,20 +194,7 @@ func TestQueueWaitsForTurn(t *testing.T) {
 	if strings.Contains(m.request(1), "later") {
 		t.Fatal("queued message leaked into the running turn")
 	}
-	deadline := time.After(2 * time.Second)
-	for {
-		m.mu.Lock()
-		n := len(m.requests)
-		m.mu.Unlock()
-		if n == 3 {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("queued turn never ran")
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+	waitRequests(t, m, 3)
 	if !strings.Contains(m.request(2), "later") {
 		t.Fatal("queued message not sent in its own turn")
 	}
@@ -207,9 +203,9 @@ func TestQueueWaitsForTurn(t *testing.T) {
 func TestInvalidToolInputIsNotRun(t *testing.T) {
 	called := false
 	reg := tools.NewRegistry()
-	m := &fakeModel{responses: []string{toolMsg("t1", "needs_path", `{}`), textMsg("ok")}}
+	m := &fakeModel{responses: []*llm.Response{toolMsg("t1", "needs_path", `{}`), textMsg("ok")}}
 	reg.Add(&stubTool{schema: tools.Schema{Required: []string{"path"}}, fn: func() { called = true }})
-	s := New("t", &Agent{Model: m, Tools: reg, Config: Config{Model: "x", MaxTokens: 1000, MaxSteps: 10}, System: func() string { return "" }})
+	s, _ := New("t", testAgent(reg, &llm.Model{ModelConfig: llm.ModelConfig{Name: "fake"}, Provider: m}), "")
 	defer s.Close()
 	s.Submit(Input{Type: "message", Text: "go"})
 	waitFor(t, s, EvTurnEnd, "done")
@@ -252,5 +248,62 @@ func TestLogResume(t *testing.T) {
 	l.Append(Event{Type: "y"})
 	if len(backlog) != 1 || (<-ch).Seq != 6 {
 		t.Fatal("subscribe gap or overlap")
+	}
+}
+
+func waitRequests(t *testing.T, m *fakeModel, n int) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for m.count() < n {
+		select {
+		case <-deadline:
+			t.Fatalf("model got %d requests, want %d", m.count(), n)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func TestModelChoice(t *testing.T) {
+	gate := &gateTool{started: make(chan struct{}), release: make(chan struct{})}
+	big := &fakeModel{responses: []*llm.Response{toolMsg("t1", "gate", `{}`)}}
+	small := &fakeModel{responses: []*llm.Response{textMsg("from small"), textMsg("again")}}
+	reg := tools.NewRegistry()
+	reg.Add(gate)
+	a := testAgent(reg,
+		&llm.Model{ModelConfig: llm.ModelConfig{Name: "big"}, Provider: big},
+		&llm.Model{ModelConfig: llm.ModelConfig{Name: "small"}, Provider: small})
+
+	if _, err := New("x", a, "nope"); err == nil {
+		t.Fatal("unknown model accepted at creation")
+	}
+	s, _ := New("t", a, "")
+	defer s.Close()
+	if s.Model() != "big" {
+		t.Fatalf("default model %q", s.Model())
+	}
+	if _, err := s.Submit(Input{Type: "message", Text: "hi", Model: "nope"}); err == nil {
+		t.Fatal("unknown model accepted in a message")
+	}
+
+	// A steer message naming another model switches at the checkpoint: the
+	// tool call's follow-up goes to "small".
+	s.Submit(Input{Type: "message", Text: "start"})
+	<-gate.started
+	s.Submit(Input{Type: "message", Text: "finish on the small model", Model: "small"})
+	close(gate.release)
+	waitFor(t, s, EvTurnEnd, "done")
+	if big.count() != 1 || small.count() != 1 {
+		t.Fatalf("big got %d requests, small got %d", big.count(), small.count())
+	}
+	if !strings.Contains(small.request(0), "gate done") {
+		t.Fatal("small model did not get the conversation so far")
+	}
+	waitFor(t, s, EvModel, "")
+
+	// The choice sticks for later messages.
+	s.Submit(Input{Type: "message", Text: "next"})
+	waitRequests(t, small, 2)
+	if s.Model() != "small" {
+		t.Fatalf("model %q after switch", s.Model())
 	}
 }

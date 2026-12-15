@@ -1,4 +1,4 @@
-// Package session runs conversations with the model. A session owns its
+// Package session runs conversations with a model. A session owns its
 // message history and an event log; clients send it Inputs at any time,
 // including while it is working, and read its Events.
 package session
@@ -10,30 +10,15 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
-
+	"github.com/twoletterai/agent/src/internal/llm"
 	"github.com/twoletterai/agent/src/internal/tools"
 )
 
-// Model streams one model response. onText receives text as it arrives.
-// When ctx is cancelled it must return promptly.
-type Model interface {
-	Stream(ctx context.Context, params anthropic.BetaMessageNewParams, onText func(string)) (*anthropic.BetaMessage, error)
-}
-
-// Config is what every session shares.
-type Config struct {
-	Model     string
-	Effort    string
-	MaxTokens int64
-	MaxSteps  int // model calls per turn
-}
-
-// Agent holds what sessions share: the model, the tools and the settings.
+// Agent holds what sessions share: the models, the tools and the settings.
 type Agent struct {
-	Model  Model
-	Tools  *tools.Registry
-	Config Config
+	Models   *llm.Models
+	Tools    *tools.Registry
+	MaxSteps int // model calls per turn
 	// System builds the system prompt. It is called once per session so
 	// the prompt stays byte-identical across that session's requests.
 	System func() string
@@ -47,12 +32,17 @@ type Agent struct {
 //   - interrupt: stop the current work now, then handle this message.
 //   - queue: handle after the current turn finishes, as its own turn.
 //
+// Model, if set, names one of the agent's configured models. The session
+// uses it from the moment the message is handed to the model, and keeps
+// using it until another message names a different one.
+//
 // Type "interrupt" stops the current work and carries no text.
 type Input struct {
-	Type string `json:"type"`
-	ID   string `json:"id,omitempty"`
-	Text string `json:"text,omitempty"`
-	Mode string `json:"mode,omitempty"`
+	Type  string `json:"type"`
+	ID    string `json:"id,omitempty"`
+	Text  string `json:"text,omitempty"`
+	Mode  string `json:"mode,omitempty"`
+	Model string `json:"model,omitempty"`
 }
 
 // Modes.
@@ -63,8 +53,9 @@ const (
 )
 
 type pendingMsg struct {
-	text string
-	mode string
+	text  string
+	mode  string
+	model string
 }
 
 // Session is one conversation.
@@ -76,6 +67,7 @@ type Session struct {
 	system string
 
 	mu      sync.Mutex
+	model   string // current model name
 	running bool
 	cancel  context.CancelFunc
 	pending []pendingMsg // for the current or next turn
@@ -83,26 +75,41 @@ type Session struct {
 	closed  bool
 
 	// Touched only by the run goroutine.
-	history []anthropic.BetaMessageParam
+	history []llm.Message
 
 	wake chan struct{}
 	stop chan struct{}
 	done chan struct{}
 }
 
-// New creates a session and starts its worker.
-func New(id string, a *Agent) *Session {
+// New creates a session using model (the agent's default if empty) and
+// starts its worker.
+func New(id string, a *Agent, model string) (*Session, error) {
+	if model == "" {
+		model = a.Models.Default()
+	}
+	if _, err := a.Models.Get(model); err != nil {
+		return nil, err
+	}
 	s := &Session{
 		ID:     id,
 		Log:    NewLog(10000),
 		agent:  a,
 		system: a.System(),
+		model:  model,
 		wake:   make(chan struct{}, 1),
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
 	go s.run()
-	return s
+	return s, nil
+}
+
+// Model returns the name of the model the session is using.
+func (s *Session) Model() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.model
 }
 
 // Close stops the session's worker and any running turn.
@@ -124,6 +131,12 @@ func (s *Session) Close() {
 // Submit hands a client input to the session. It never blocks on the
 // model. The returned ack event is also written to the log.
 func (s *Session) Submit(in Input) (Event, error) {
+	if in.Model != "" {
+		if _, err := s.agent.Models.Get(in.Model); err != nil {
+			return Event{}, err
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -147,7 +160,7 @@ func (s *Session) Submit(in Input) (Event, error) {
 		if mode == "" {
 			mode = ModeSteer
 		}
-		msg := pendingMsg{text: in.Text, mode: mode}
+		msg := pendingMsg{text: in.Text, mode: mode, model: in.Model}
 		var reason string
 		switch {
 		case !s.running:
@@ -172,7 +185,7 @@ func (s *Session) Submit(in Input) (Event, error) {
 		case s.wake <- struct{}{}:
 		default:
 		}
-		return s.Log.Append(Event{Type: EvAck, ID: in.ID, Reason: reason}), nil
+		return s.Log.Append(Event{Type: EvAck, ID: in.ID, Reason: reason, Model: in.Model}), nil
 
 	default:
 		return Event{}, fmt.Errorf("unknown input type %q (want message or interrupt)", in.Type)
@@ -218,18 +231,26 @@ func (s *Session) run() {
 	}
 }
 
-func (s *Session) drainPending() []pendingMsg {
+// takePending removes the waiting messages and applies the last model any
+// of them names.
+func (s *Session) takePending() []pendingMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.pending
 	s.pending = nil
+	for _, m := range p {
+		if m.model != "" && m.model != s.model {
+			s.model = m.model
+			s.Log.Append(Event{Type: EvModel, Model: m.model})
+		}
+	}
 	return p
 }
 
 // pendingBlocks turns user messages into text blocks. Messages that arrive
 // while the model is mid-task are labelled so it knows they are new.
-func pendingBlocks(msgs []pendingMsg, midTurn bool) []anthropic.BetaContentBlockParamUnion {
-	var out []anthropic.BetaContentBlockParamUnion
+func pendingBlocks(msgs []pendingMsg, midTurn bool) []llm.Block {
+	var out []llm.Block
 	for _, m := range msgs {
 		text := m.text
 		switch {
@@ -238,7 +259,7 @@ func pendingBlocks(msgs []pendingMsg, midTurn bool) []anthropic.BetaContentBlock
 		case midTurn:
 			text = "[New message from the user, sent while you were working]\n" + text
 		}
-		out = append(out, anthropic.NewBetaTextBlock(text))
+		out = append(out, llm.Block{Type: llm.BlockText, Text: text})
 	}
 	return out
 }
@@ -246,58 +267,42 @@ func pendingBlocks(msgs []pendingMsg, midTurn bool) []anthropic.BetaContentBlock
 // appendUser adds blocks as a user message, merging into the last message
 // if it is already a user message (after an interrupted model call, or
 // tool results from an interrupted turn), so roles keep alternating.
-func (s *Session) appendUser(blocks []anthropic.BetaContentBlockParamUnion) {
+func (s *Session) appendUser(blocks []llm.Block) {
 	if len(blocks) == 0 {
 		return
 	}
-	if n := len(s.history); n > 0 && s.history[n-1].OfUser != nil {
-		u := s.history[n-1].OfUser
-		u.Content = append(u.Content, blocks...)
+	if n := len(s.history); n > 0 && s.history[n-1].Role == llm.RoleUser {
+		s.history[n-1].Blocks = append(s.history[n-1].Blocks, blocks...)
 		return
 	}
-	s.history = append(s.history, anthropic.NewBetaUserMessage(blocks...))
+	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Blocks: blocks})
 }
 
-func (s *Session) params() anthropic.BetaMessageNewParams {
-	cfg := s.agent.Config
-	var toolParams []anthropic.BetaToolUnionParam
+func (s *Session) request() llm.Request {
+	req := llm.Request{System: s.system, Messages: s.history}
 	for _, t := range s.agent.Tools.List() {
 		sc := t.Schema()
-		tp := anthropic.BetaToolParam{
-			Name:        t.Name(),
-			Description: anthropic.String(t.Description()),
-			InputSchema: anthropic.BetaToolInputSchemaParam{Properties: sc.Properties, Required: sc.Required},
-			// Large inputs (file contents) stream as they are generated;
-			// runTools validates every input before running it.
-			EagerInputStreaming: anthropic.Bool(true),
-		}
-		toolParams = append(toolParams, anthropic.BetaToolUnionParam{OfTool: &tp})
+		req.Tools = append(req.Tools, llm.ToolDef{
+			Name: t.Name(), Description: t.Description(), Properties: sc.Properties, Required: sc.Required,
+		})
 	}
-	p := anthropic.BetaMessageNewParams{
-		Model:     anthropic.Model(cfg.Model),
-		MaxTokens: cfg.MaxTokens,
-		Messages:  s.history,
-		Tools:     toolParams,
-		System:    []anthropic.BetaTextBlockParam{{Text: s.system}},
-		// Cache the growing conversation prefix automatically.
-		CacheControl: anthropic.BetaCacheControlEphemeralParam{},
-		OutputConfig: anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffort(cfg.Effort)},
-		// If the model declines on policy grounds, let the API re-serve the
-		// request on a fallback model it picks by refusal category.
-		Fallbacks: anthropic.BetaFallbacksParamOfDefault(),
-		Betas:     []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
-	}
-	return p
+	return req
 }
 
 // runTurn drives the model until it stops calling tools, then checks for
 // steering messages that arrived meanwhile.
 func (s *Session) runTurn(ctx context.Context) {
-	s.appendUser(pendingBlocks(s.drainPending(), false))
-	s.emit(Event{Type: EvTurnStart})
+	s.appendUser(pendingBlocks(s.takePending(), false))
+	s.emit(Event{Type: EvTurnStart, Model: s.Model()})
 
-	for step := 0; step < s.agent.Config.MaxSteps; step++ {
-		msg, err := s.agent.Model.Stream(ctx, s.params(), func(t string) {
+	for step := 0; step < s.agent.MaxSteps; step++ {
+		model, err := s.agent.Models.Get(s.Model())
+		if err != nil {
+			s.emit(Event{Type: EvError, Text: err.Error()})
+			s.emit(Event{Type: EvTurnEnd, Reason: "error"})
+			return
+		}
+		resp, err := model.Stream(ctx, s.request(), func(t string) {
 			s.emit(Event{Type: EvTextDelta, Text: t})
 		})
 		if ctx.Err() != nil {
@@ -307,34 +312,27 @@ func (s *Session) runTurn(ctx context.Context) {
 			return
 		}
 		if err != nil {
-			s.emit(Event{Type: EvError, Text: describeError(err)})
+			s.emit(Event{Type: EvError, Text: err.Error()})
 			s.emit(Event{Type: EvTurnEnd, Reason: "error"})
 			return
 		}
-		if msg.StopReason == anthropic.BetaStopReasonRefusal {
+		if resp.StopReason == llm.StopRefusal {
 			// A refusal can cut a tool call off mid-input: never run it,
 			// and keep the response out of history.
-			s.emit(Event{Type: EvError, Text: "the model declined this request (" + string(msg.StopDetails.Category) + ")"})
+			s.emit(Event{Type: EvError, Text: "the model declined this request (" + resp.Detail + ")"})
 			s.emit(Event{Type: EvTurnEnd, Reason: "refusal"})
 			return
 		}
-		s.history = append(s.history, msg.ToParam())
+		s.history = append(s.history, resp.Message)
 
-		var uses []anthropic.BetaToolUseBlock
-		for _, b := range msg.Content {
-			if u, ok := b.AsAny().(anthropic.BetaToolUseBlock); ok {
-				uses = append(uses, u)
-			}
-		}
-
-		var results []anthropic.BetaContentBlockParamUnion
-		if len(uses) > 0 {
-			if msg.StopReason == anthropic.BetaStopReasonMaxTokens {
+		var results []llm.Block
+		if uses := resp.ToolUses(); len(uses) > 0 {
+			if resp.StopReason == llm.StopMaxTokens {
 				// The last tool input was cut off. Answer every call so the
 				// history stays valid, and let the model try again.
 				for _, u := range uses {
-					results = append(results, anthropic.NewBetaToolResultBlock(u.ID,
-						"Not run: your response hit max_tokens before this tool input was complete. Call it again, with smaller inputs if needed.", true))
+					results = append(results, llm.Block{Type: llm.BlockToolResult, ToolUseID: u.ToolUseID, IsError: true,
+						Text: "Not run: your response hit max_tokens before this tool input was complete. Call it again, with smaller inputs if needed."})
 				}
 			} else {
 				results = s.runTools(ctx, uses)
@@ -350,7 +348,7 @@ func (s *Session) runTurn(ctx context.Context) {
 		}
 
 		// Checkpoint: hand over anything the user sent while we worked.
-		steer := s.drainPending()
+		steer := s.takePending()
 		if len(steer) > 0 {
 			s.emit(Event{Type: EvSteered, Text: fmt.Sprintf("%d message(s)", len(steer))})
 		}
@@ -366,16 +364,15 @@ func (s *Session) runTurn(ctx context.Context) {
 
 // runTools runs one response's tool calls concurrently and returns their
 // results in call order.
-func (s *Session) runTools(ctx context.Context, uses []anthropic.BetaToolUseBlock) []anthropic.BetaContentBlockParamUnion {
-	results := make([]anthropic.BetaContentBlockParamUnion, len(uses))
+func (s *Session) runTools(ctx context.Context, uses []llm.Block) []llm.Block {
+	results := make([]llm.Block, len(uses))
 	var wg sync.WaitGroup
 	for i, u := range uses {
-		input := json.RawMessage(u.JSON.Input.Raw())
-		s.emit(Event{Type: EvToolCall, Name: u.Name, ToolUseID: u.ID, Input: input})
+		s.emit(Event{Type: EvToolCall, Name: u.ToolName, ToolUseID: u.ToolUseID, Input: u.Input})
 		wg.Add(1)
-		go func(i int, u anthropic.BetaToolUseBlock) {
+		go func(i int, u llm.Block) {
 			defer wg.Done()
-			out, err := s.callTool(ctx, u.Name, input)
+			out, err := s.callTool(ctx, u.ToolName, u.Input)
 			if ctx.Err() != nil {
 				out, err = "", errors.New("interrupted by the user before this tool finished")
 			}
@@ -383,8 +380,8 @@ func (s *Session) runTools(ctx context.Context, uses []anthropic.BetaToolUseBloc
 			if isErr {
 				out = err.Error()
 			}
-			s.emit(Event{Type: EvToolResult, Name: u.Name, ToolUseID: u.ID, Text: truncate(out, 2000), IsError: isErr})
-			results[i] = anthropic.NewBetaToolResultBlock(u.ID, out, isErr)
+			s.emit(Event{Type: EvToolResult, Name: u.ToolName, ToolUseID: u.ToolUseID, Text: truncate(out, 2000), IsError: isErr})
+			results[i] = llm.Block{Type: llm.BlockToolResult, ToolUseID: u.ToolUseID, Text: out, IsError: isErr}
 		}(i, u)
 	}
 	wg.Wait()
@@ -400,21 +397,6 @@ func (s *Session) callTool(ctx context.Context, name string, input json.RawMessa
 		return "", fmt.Errorf("not run: %v. Raw input: %s", err, truncate(string(input), 500))
 	}
 	return t.Call(ctx, input)
-}
-
-func describeError(err error) string {
-	var apiErr *anthropic.Error
-	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case 401, 403:
-			return "Claude API authentication failed: check ANTHROPIC_API_KEY (" + apiErr.Error() + ")"
-		case 429:
-			return "Claude API rate limit reached; try again shortly"
-		default:
-			return fmt.Sprintf("Claude API error %d: %v", apiErr.StatusCode, apiErr)
-		}
-	}
-	return err.Error()
 }
 
 func truncate(s string, n int) string {

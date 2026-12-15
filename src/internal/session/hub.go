@@ -21,8 +21,9 @@ type Hub struct {
 // NewHub returns an empty hub.
 func NewHub(a *Agent) *Hub { return &Hub{agent: a, sessions: map[string]*Session{}} }
 
-// Get returns a session, creating it if create is set.
-func (h *Hub) Get(id string, create bool) (*Session, error) {
+// Get returns a session, creating it if create is set. model is used only
+// when the session is created ("" for the agent's default).
+func (h *Hub) Get(id string, create bool, model string) (*Session, error) {
 	if !validID.MatchString(id) {
 		return nil, fmt.Errorf("invalid session id %q", id)
 	}
@@ -34,17 +35,19 @@ func (h *Hub) Get(id string, create bool) (*Session, error) {
 	if !create {
 		return nil, fmt.Errorf("no session %q", id)
 	}
-	s := New(id, h.agent)
+	s, err := New(id, h.agent, model)
+	if err != nil {
+		return nil, err
+	}
 	h.sessions[id] = s
 	return s, nil
 }
 
 // Create starts a session with a random id.
-func (h *Hub) Create() *Session {
+func (h *Hub) Create(model string) (*Session, error) {
 	b := make([]byte, 8)
 	rand.Read(b)
-	s, _ := h.Get("s_"+hex.EncodeToString(b), true)
-	return s
+	return h.Get("s_"+hex.EncodeToString(b), true, model)
 }
 
 // List returns the ids of all sessions.

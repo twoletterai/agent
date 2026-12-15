@@ -2,7 +2,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/twoletterai/agent/src/internal/llm"
 	"github.com/twoletterai/agent/src/internal/tools"
 )
 
@@ -22,10 +25,13 @@ type Config struct {
 	// The token itself never goes in this file.
 	TokenEnv string `yaml:"token_env"`
 
-	Model     string `yaml:"model"`
-	Effort    string `yaml:"effort"`
-	MaxTokens int64  `yaml:"max_tokens"`
-	MaxSteps  int    `yaml:"max_steps"`
+	// Models the agent may use. Clients pick one by name; DefaultModel is
+	// used when they do not. See llm.ModelConfig for the fields.
+	Models       []llm.ModelConfig `yaml:"models"`
+	DefaultModel string            `yaml:"default_model"`
+
+	// MaxSteps caps model calls per turn.
+	MaxSteps int `yaml:"max_steps"`
 
 	// SystemPrompt is added to the built-in system prompt.
 	SystemPrompt string `yaml:"system_prompt"`
@@ -45,15 +51,20 @@ type Config struct {
 	Token string `yaml:"-"`
 }
 
+// DefaultModel is used when the config lists no models.
+var DefaultModel = llm.ModelConfig{
+	Name:     "claude",
+	Provider: llm.ProviderAnthropic,
+	Model:    "claude-opus-5-5",
+	Effort:   "high",
+}
+
 // Load reads path (if it exists) over the defaults. Relative paths in the
 // file are taken relative to the file's directory.
 func Load(path string) (*Config, error) {
 	c := &Config{
 		Listen:       "127.0.0.1:7700",
 		TokenEnv:     "AGENT_TOKEN",
-		Model:        "claude-opus-5-5",
-		Effort:       "high",
-		MaxTokens:    64000,
 		MaxSteps:     50,
 		MemoryDir:    "data/memory",
 		MaxReadBytes: 256 * 1024,
@@ -66,7 +77,9 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := yaml.Unmarshal(raw, c); err != nil {
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		dec.KnownFields(true) // a misspelled or outdated key is an error, not ignored
+		if err := dec.Decode(c); err != nil && err != io.EOF {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		base = filepath.Dir(path)
@@ -83,6 +96,13 @@ func Load(path string) (*Config, error) {
 		c.Files[i].Path = rel(c.Files[i].Path)
 	}
 
+	if len(c.Models) == 0 {
+		c.Models = []llm.ModelConfig{DefaultModel}
+	}
+	if c.DefaultModel == "" {
+		c.DefaultModel = c.Models[0].Name
+	}
+
 	if err := c.applyEnv(os.LookupEnv); err != nil {
 		return nil, err
 	}
@@ -95,9 +115,7 @@ func Load(path string) (*Config, error) {
 // this way are relative to the working directory, not the config file.
 const (
 	EnvListen       = "AGENT_LISTEN"
-	EnvModel        = "AGENT_MODEL"
-	EnvEffort       = "AGENT_EFFORT"
-	EnvMaxTokens    = "AGENT_MAX_TOKENS"
+	EnvModel        = "AGENT_MODEL" // name of the default model
 	EnvMaxSteps     = "AGENT_MAX_STEPS"
 	EnvSystemPrompt = "AGENT_SYSTEM_PROMPT"
 	EnvMemoryDir    = "AGENT_MEMORY_DIR"
@@ -128,14 +146,10 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
 	}
 
 	str(EnvListen, &c.Listen)
-	str(EnvModel, &c.Model)
-	str(EnvEffort, &c.Effort)
+	str(EnvModel, &c.DefaultModel)
 	str(EnvSystemPrompt, &c.SystemPrompt)
 	str(EnvMemoryDir, &c.MemoryDir)
 	str(EnvToolsDir, &c.Tools.Dir)
-	if err := num(EnvMaxTokens, &c.MaxTokens); err != nil {
-		return err
-	}
 	steps := int64(c.MaxSteps)
 	if err := num(EnvMaxSteps, &steps); err != nil {
 		return err
@@ -154,13 +168,21 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
 }
 
 func (c *Config) validate() error {
-	switch c.Effort {
-	case "low", "medium", "high", "xhigh", "max":
-	default:
-		return fmt.Errorf("effort must be low, medium, high, xhigh or max, not %q", c.Effort)
+	if c.MaxSteps <= 0 {
+		return fmt.Errorf("max_steps must be positive")
 	}
-	if c.MaxTokens <= 0 || c.MaxSteps <= 0 {
-		return fmt.Errorf("max_tokens and max_steps must be positive")
+	names := map[string]bool{}
+	for i := range c.Models {
+		if err := c.Models[i].Validate(); err != nil {
+			return err
+		}
+		if names[c.Models[i].Name] {
+			return fmt.Errorf("model %q is listed twice", c.Models[i].Name)
+		}
+		names[c.Models[i].Name] = true
+	}
+	if !names[c.DefaultModel] {
+		return fmt.Errorf("default model %q is not one of the configured models", c.DefaultModel)
 	}
 	if c.Token == "" && !IsLoopback(c.Listen) {
 		return fmt.Errorf("listen address %s is reachable from other machines: set a client token in $%s", c.Listen, c.TokenEnv)
