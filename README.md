@@ -1,2 +1,154 @@
 # agent
+
 An edge AI agent with personas, memory, etc.
+
+A single Go binary that runs on a machine. It has its own memory directory,
+access only to the files you allow, and tools that come from plugins. Clients
+connect over WebSocket and can keep talking to the agent while it works.
+
+## Quick start
+
+```bash
+make all                      # builds bin/agent, bin/agentctl and the example plugin
+cp agent.example.yaml agent.yaml
+mkdir -p data/shared
+ant auth login                # or: export ANTHROPIC_API_KEY=...
+./bin/agent                   # listens on 127.0.0.1:7700
+```
+
+In another terminal:
+
+```bash
+./bin/agentctl -session main
+```
+
+Type a message and press Enter. While the agent is working you can keep
+typing:
+
+| You type      | What happens |
+|---------------|--------------|
+| `text`        | **steer**: handed to the agent at its next checkpoint (after the current model call or tool calls), without stopping its work |
+| `/i text`     | **interrupt**: stop now, then handle this instead |
+| `/q text`     | **queue**: handle after the current task, as its own turn |
+| `/stop`       | interrupt with no new message |
+
+## How it fits together
+
+```
+client ──WebSocket──▶ server ──▶ session ──▶ Claude API (streaming)
+                                    │
+                                    ├── built-in tools: files (allowlist), memory
+                                    └── plugin tools ──stdio MCP──▶ plugin processes
+```
+
+- **Session** (`internal/session`): one conversation. It keeps a numbered
+  event log, so a client that drops can reconnect with `?since=<seq>` and
+  miss nothing. Between every model call and tool call it checks for new
+  messages; that checkpoint is what lets the agent change course mid-task.
+- **Tools** (`internal/tools`): `list_files`, `read_file` and `write_file`
+  only reach paths under `files:` in the config, checked after following
+  symlinks, with write access per root. `memory_*` tools manage the agent's
+  own notes; `MEMORY.md` is loaded into every new session.
+- **Plugins** (`internal/plugin`): see below.
+
+## Protocol
+
+`GET /v1/sessions/{id}/ws?since=N` opens a WebSocket (the session is created
+if new). Send JSON inputs; receive JSON events.
+
+```jsonc
+// client → agent
+{"type":"message", "id":"c1", "text":"...", "mode":"steer"}   // or "interrupt", "queue"
+{"type":"interrupt", "id":"c2"}
+
+// agent → client (every event has seq and time)
+{"seq":1, "type":"ack", "id":"c1", "reason":"starting"}   // or at_checkpoint, interrupting, queued
+{"seq":2, "type":"turn_start"}
+{"seq":3, "type":"text_delta", "text":"Let me look"}
+{"seq":4, "type":"tool_call", "name":"read_file", "tool_use_id":"toolu_...", "input":{...}}
+{"seq":5, "type":"tool_result", "name":"read_file", "tool_use_id":"toolu_...", "text":"...", "is_error":false}
+{"seq":6, "type":"steered", "text":"1 message(s)"}
+{"seq":7, "type":"turn_end", "reason":"done"}             // or interrupted, error, refusal, max_steps
+```
+
+Plain HTTP works too, for clients that only need to send a command or check
+the latest output:
+
+```
+POST /v1/sessions                     create a session -> {"id": ...}
+POST /v1/sessions/{id}/input          send one input -> its ack event
+GET  /v1/sessions/{id}/events?since=N events after seq N
+GET  /v1/tools                        the tools the model can call
+GET  /healthz
+```
+
+## Plugins
+
+A plugin is a directory in `plugins/` with a `plugin.yaml`. It runs only if
+`plugins.enabled` in `agent.yaml` names it.
+
+```yaml
+name: s3
+kind: mcp                 # or "instructions": Markdown only, no process
+run:
+  command: ./bin/${os}-${arch}/s3-mcp    # or e.g. uvx <package>
+env:     {AWS_REGION: us-east-1}
+secrets: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY]
+setup:   setup.sh
+```
+
+- **mcp** plugins are separate processes that speak the
+  [Model Context Protocol](https://modelcontextprotocol.io) on stdin and
+  stdout, so they can be written in any language, and existing MCP servers
+  work as plugins. Their tools appear to the model as `<plugin>__<tool>`. A
+  plugin that crashes is restarted on its next call; an interrupt sends it
+  an MCP cancellation.
+- **INSTRUCTIONS.md** in a plugin is added to the system prompt, to teach
+  the model when and how to use it.
+- **secrets** are copied from the agent's environment into that plugin's
+  process only. The plugin gets no other environment beyond `PATH`, `HOME`,
+  `LANG`, `TMPDIR` and `USER`. The model never sees secret values.
+- **setup** scripts never run automatically. `agent plugin setup NAME`
+  prints the script and asks before running it.
+
+`plugins/hostinfo` is a working example in Go, using the small MCP server
+helper in `pkg/mcp`. `examples/plugins/s3` is a template for wrapping an
+existing S3 MCP server.
+
+```bash
+./bin/agent plugin list
+./bin/agent plugin setup s3
+```
+
+## Security defaults
+
+- Listens on `127.0.0.1` only. To listen on another address you must set a
+  client token in `$AGENT_TOKEN`; clients send it as
+  `Authorization: Bearer <token>` (or `?token=` from a browser).
+- Cross-origin browser WebSocket connections are rejected.
+- File access is limited to the allowlist, checked after following symlinks.
+- Tool inputs are checked against the tool's schema before a tool runs.
+
+## Model settings
+
+The agent uses `claude-opus-5-5` at effort `high` by default (set `model`
+and `effort` in `agent.yaml`). Requests turn on the API's server-side
+refusal fallback (`fallbacks: "default"`, a beta), so a request the model
+declines on policy grounds is retried on a fallback model in the same call.
+
+## Not done yet
+
+- Sessions live in memory: history and events are lost when the agent
+  restarts.
+- No context compaction yet, so a very long session will eventually hit the
+  context window.
+- No checksums or signatures on plugins, and no per-plugin network limits.
+- No approval step for dangerous tool calls (for example, overwriting a
+  file).
+- The `hostinfo` plugin's `disk_free` tool builds on Linux and macOS only.
+
+## Development
+
+```bash
+make test        # go test -race ./...
+```

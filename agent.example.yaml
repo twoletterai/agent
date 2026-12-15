@@ -1,0 +1,31 @@
+# Copy to agent.yaml and edit. Relative paths are relative to this file.
+
+# Local only by default. To listen on other interfaces you must set a client
+# token in the environment variable named by token_env.
+listen: 127.0.0.1:7700
+token_env: AGENT_TOKEN
+
+model: claude-opus-5-5
+effort: high          # low | medium | high | xhigh | max
+max_tokens: 64000     # per model call
+max_steps: 50         # model calls per turn
+
+# Extra instructions added to the system prompt.
+system_prompt: ""
+
+# The agent's own notes. MEMORY.md here is loaded into every new session.
+memory_dir: data/memory
+
+# The file allowlist. Everything else on the machine is off limits.
+files:
+  - path: ./data/shared
+    write: true
+#  - path: /var/log
+#    write: false
+max_read_bytes: 262144
+
+plugins:
+  dir: plugins
+  # Only plugins named here run, so adding a folder never runs code by itself.
+  enabled:
+    - hostinfo

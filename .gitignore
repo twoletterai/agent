@@ -1,0 +1,4 @@
+/bin/
+/plugins/*/bin/
+/data/
+/agent.yaml

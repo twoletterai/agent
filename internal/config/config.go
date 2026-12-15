@@ -1,0 +1,112 @@
+// Package config loads the agent's YAML configuration.
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/twoletterai/agent/internal/tools"
+)
+
+// Config is agent.yaml.
+type Config struct {
+	// Listen is the address for HTTP and WebSocket clients.
+	Listen string `yaml:"listen"`
+	// TokenEnv names the environment variable holding the client token.
+	// The token itself never goes in this file.
+	TokenEnv string `yaml:"token_env"`
+
+	Model     string `yaml:"model"`
+	Effort    string `yaml:"effort"`
+	MaxTokens int64  `yaml:"max_tokens"`
+	MaxSteps  int    `yaml:"max_steps"`
+
+	// SystemPrompt is added to the built-in system prompt.
+	SystemPrompt string `yaml:"system_prompt"`
+
+	MemoryDir    string       `yaml:"memory_dir"`
+	Files        []tools.Root `yaml:"files"`
+	MaxReadBytes int64        `yaml:"max_read_bytes"`
+
+	Plugins struct {
+		Dir     string   `yaml:"dir"`
+		Enabled []string `yaml:"enabled"`
+	} `yaml:"plugins"`
+
+	// Token is read from TokenEnv at load time.
+	Token string `yaml:"-"`
+}
+
+// Load reads path (if it exists) over the defaults. Relative paths in the
+// file are taken relative to the file's directory.
+func Load(path string) (*Config, error) {
+	c := &Config{
+		Listen:       "127.0.0.1:7700",
+		TokenEnv:     "AGENT_TOKEN",
+		Model:        "claude-opus-5-5",
+		Effort:       "high",
+		MaxTokens:    64000,
+		MaxSteps:     50,
+		MemoryDir:    "data/memory",
+		MaxReadBytes: 256 * 1024,
+	}
+	c.Plugins.Dir = "plugins"
+
+	base := "."
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := yaml.Unmarshal(raw, c); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		base = filepath.Dir(path)
+	}
+	rel := func(p string) string {
+		if p == "" || filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(base, p)
+	}
+	c.MemoryDir = rel(c.MemoryDir)
+	c.Plugins.Dir = rel(c.Plugins.Dir)
+	for i := range c.Files {
+		c.Files[i].Path = rel(c.Files[i].Path)
+	}
+
+	c.Token = os.Getenv(c.TokenEnv)
+	return c, c.validate()
+}
+
+func (c *Config) validate() error {
+	switch c.Effort {
+	case "low", "medium", "high", "xhigh", "max":
+	default:
+		return fmt.Errorf("effort must be low, medium, high, xhigh or max, not %q", c.Effort)
+	}
+	if c.MaxTokens <= 0 || c.MaxSteps <= 0 {
+		return fmt.Errorf("max_tokens and max_steps must be positive")
+	}
+	if c.Token == "" && !IsLoopback(c.Listen) {
+		return fmt.Errorf("listen address %s is reachable from other machines: set a client token in $%s", c.Listen, c.TokenEnv)
+	}
+	return nil
+}
+
+// IsLoopback reports whether addr only accepts local connections.
+func IsLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

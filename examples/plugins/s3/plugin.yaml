@@ -1,0 +1,23 @@
+# TEMPLATE: an S3 plugin that wraps an existing MCP server.
+# Copy this directory into plugins/, set run.command and run.args to the S3
+# MCP server you choose, then add "s3" to plugins.enabled in agent.yaml.
+name: s3
+version: 0.1.0
+description: Read and write objects in S3 buckets
+kind: mcp
+run:
+  # For a Python server published on PyPI, for example:
+  #   command: uvx
+  #   args: ["<package-name>"]
+  command: ./bin/${os}-${arch}/s3-mcp
+  args: []
+env:
+  AWS_REGION: us-east-1
+# Passed from the agent's own environment to this process only.
+# The model sees the tools, never these values.
+secrets:
+  - AWS_ACCESS_KEY_ID
+  - AWS_SECRET_ACCESS_KEY
+# Shown to a person and run only with their approval:
+#   agent plugin setup s3
+setup: setup.sh
