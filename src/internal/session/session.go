@@ -20,6 +20,9 @@ type Agent struct {
 	Models   *llm.Models
 	Tools    *tools.Registry
 	MaxSteps int // model calls per turn
+	// MaxEvents is how many events a session keeps for clients to replay
+	// (it holds up to twice this before compacting). 0 means 10000.
+	MaxEvents int
 	// System builds the system prompt. It is called once per session so
 	// the prompt stays byte-identical across that session's requests.
 	System func() string
@@ -101,10 +104,17 @@ func New(id string, a *Agent, model string) (*Session, error) {
 	return s, nil
 }
 
+func (a *Agent) maxEvents() int {
+	if a.MaxEvents > 0 {
+		return a.MaxEvents
+	}
+	return 10000
+}
+
 func newSession(id string, a *Agent, model string) *Session {
 	return &Session{
 		ID:     id,
-		Log:    NewLog(10000),
+		Log:    NewLog(a.maxEvents()),
 		agent:  a,
 		system: a.System(),
 		model:  model,
@@ -117,11 +127,10 @@ func newSession(id string, a *Agent, model string) *Session {
 // attach saves the session through f from now on.
 func (s *Session) attach(f *files) {
 	s.files = f
-	s.Log.sink = func(e Event) {
-		if err := f.appendEvent(e); err != nil {
-			s.saveFailed(err)
-		}
-	}
+	s.Log.mu.Lock()
+	s.Log.saver = f
+	s.Log.failed = s.saveFailed
+	s.Log.mu.Unlock()
 }
 
 // saveFailed reports a write error once per session, so a full disk does

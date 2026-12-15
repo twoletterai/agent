@@ -32,6 +32,7 @@ models:
 
 default_model: opus
 max_steps: 50                     # model calls per turn
+max_events: 10000                 # events each session keeps for clients to replay
 
 # Extra instructions added to the system prompt.
 system_prompt: ""

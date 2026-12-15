@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -147,4 +148,104 @@ func TestDeleteRemovesFiles(t *testing.T) {
 	if err := hub.Delete("gone"); err == nil {
 		t.Fatal("second delete succeeded")
 	}
+}
+
+func TestCompactMergesFinishedTurns(t *testing.T) {
+	var in []Event
+	add := func(typ, text string) {
+		in = append(in, Event{Seq: int64(len(in) + 1), Type: typ, Text: text})
+	}
+	add(EvTurnStart, "")
+	add(EvTextDelta, "a")
+	add(EvTextDelta, "b")
+	add(EvToolCall, "")
+	add(EvTextDelta, "c")
+	add(EvTurnEnd, "")
+	add(EvTurnStart, "")
+	add(EvTextDelta, "x") // a turn still running: left alone
+	add(EvTextDelta, "y")
+
+	got := compact(in, 100)
+	var summary []string
+	for _, e := range got {
+		summary = append(summary, e.Type+":"+e.Text+":"+strconv.FormatInt(e.Seq, 10))
+	}
+	want := []string{"turn_start::1", "text_delta:ab:3", "tool_call::4", "text_delta:c:5",
+		"turn_end::6", "turn_start::7", "text_delta:x:8", "text_delta:y:9"}
+	if !reflect.DeepEqual(summary, want) {
+		t.Fatalf("got  %v\nwant %v", summary, want)
+	}
+	if in[1].Text != "a" {
+		t.Error("compact changed its input")
+	}
+
+	// Keeps the newest max, and Since works across the seq gaps.
+	l := NewLog(3)
+	l.restore(compact(in, 3))
+	if s := l.Since(0); len(s) != 3 || s[0].Seq != 7 {
+		t.Fatalf("Since(0) = %+v", s)
+	}
+	if s := l.Since(7); len(s) != 2 || s[0].Seq != 8 {
+		t.Fatalf("Since(7) = %+v", s)
+	}
+}
+
+func TestEventFileStaysBounded(t *testing.T) {
+	store, _ := OpenStore(t.TempDir())
+	f, err := store.create("cap", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := NewLog(100)
+	l.saver = f
+	l.failed = func(err error) { t.Error(err) }
+	for turn := 0; turn < 200; turn++ {
+		l.Append(Event{Type: EvTurnStart})
+		for i := 0; i < 20; i++ {
+			l.Append(Event{Type: EvTextDelta, Text: "w"})
+		}
+		l.Append(Event{Type: EvTurnEnd, Reason: "done"})
+	}
+	f.close()
+
+	raw, _ := os.ReadFile(filepath.Join(store.dir, "cap", "events.jsonl"))
+	if lines := strings.Count(string(raw), "\n"); lines >= 200 {
+		t.Fatalf("events.jsonl has %d lines, want under 200", lines)
+	}
+	if len(l.Since(0)) >= 200 {
+		t.Fatalf("log holds %d events in memory", len(l.Since(0)))
+	}
+
+	// What is on disk is what a restarted agent replays.
+	_, _, saved, err := store.load("cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2 := NewLog(100)
+	l2.restore(saved)
+	if !reflect.DeepEqual(eventKeys(l2.Since(0)), eventKeys(l.Since(0))) {
+		t.Fatal("restored events differ from the live log")
+	}
+	last := l.Since(0)[len(l.Since(0))-1]
+	if last.Seq != 200*22 || l2.Append(Event{Type: "x"}).Seq != last.Seq+1 {
+		t.Fatalf("numbering broken: last seq %d", last.Seq)
+	}
+	// Old turns were merged, so the kept window spans many turns.
+	turns := 0
+	for _, e := range l.Since(0) {
+		if e.Type == EvTurnEnd {
+			turns++
+		}
+	}
+	if turns < 20 {
+		t.Errorf("kept window spans %d turns, want at least 20", turns)
+	}
+}
+
+func eventKeys(events []Event) []string {
+	var out []string
+	for _, e := range events {
+		out = append(out, strconv.FormatInt(e.Seq, 10)+e.Type+e.Text)
+	}
+	return out
 }

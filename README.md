@@ -82,6 +82,7 @@ environment variables override the file when set:
 | `AGENT_LISTEN` | `listen` |
 | `AGENT_MODEL` | `default_model` (a model's name) |
 | `AGENT_MAX_STEPS` | `max_steps` |
+| `AGENT_MAX_EVENTS` | `max_events` |
 | `AGENT_SYSTEM_PROMPT` | `system_prompt` |
 | `AGENT_MEMORY_DIR` | `memory_dir` |
 | `AGENT_SESSIONS_DIR` | `sessions_dir`; set but empty keeps sessions in memory only |
@@ -127,6 +128,15 @@ client ──WebSocket──▶ server ──▶ session ──▶ model (Claude
   that were queued but not yet started are not saved. Files are created
   with mode 0600 in a 0700 folder. `sessions_dir: ""` keeps sessions in
   memory only.
+- **Event log size** (`max_events`, default 10000): each session keeps at
+  least that many events and at most twice that. When it reaches twice,
+  it compacts: in finished turns, each run of `text_delta` events becomes
+  one event with the whole text (keeping the seq of the last piece), then
+  only the newest `max_events` are kept and `events.jsonl` is rewritten to
+  match. Seqs then have gaps. A client resuming from a seq older than what
+  is kept gets what is left; it can tell because the first event's seq is
+  more than `since + 1`. The conversation sent to the model
+  (`history.jsonl`) is never trimmed by this.
 - **Built-in tools** (`src/internal/tools`): `list_files`, `read_file` and `write_file`
   only reach paths under `files:` in the config, checked after following
   symlinks, with write access per root. `memory_*` tools manage the agent's
@@ -267,8 +277,8 @@ trained for tool calling.
 
 ## Not done yet
 
-- `events.jsonl` grows with every streamed text chunk and is never trimmed;
-  delete old sessions with `DELETE /v1/sessions/{id}`.
+- `history.jsonl` grows with the conversation; delete old sessions with
+  `DELETE /v1/sessions/{id}`.
 - No context compaction yet, so a very long session will eventually hit the
   context window.
 - No checksums or signatures on tool packages, and no per-package network limits.

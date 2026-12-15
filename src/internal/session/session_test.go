@@ -239,8 +239,8 @@ func TestLogResume(t *testing.T) {
 	if len(got) != 2 || got[0].Seq != 4 {
 		t.Fatalf("Since(3) = %+v", got)
 	}
-	// Older than retained: returns what is kept.
-	if got := l.Since(0); len(got) != 3 || got[0].Seq != 3 {
+	// Under 2*max nothing is dropped yet.
+	if got := l.Since(0); len(got) != 5 || got[0].Seq != 1 {
 		t.Fatalf("Since(0) = %+v", got)
 	}
 	backlog, ch, cancel := l.Subscribe(4)

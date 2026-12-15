@@ -109,10 +109,11 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 	}
 
 	agent := &session.Agent{
-		Models:   models,
-		Tools:    reg,
-		MaxSteps: cfg.MaxSteps,
-		System:   func() string { return systemPrompt(cfg, mem, fsys, pkgs) },
+		Models:    models,
+		Tools:     reg,
+		MaxSteps:  cfg.MaxSteps,
+		MaxEvents: cfg.MaxEvents,
+		System:    func() string { return systemPrompt(cfg, mem, fsys, pkgs) },
 	}
 	var store *session.Store
 	if cfg.SessionsDir != "" {

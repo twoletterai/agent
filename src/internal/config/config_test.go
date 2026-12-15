@@ -99,6 +99,15 @@ func TestEnvInvalid(t *testing.T) {
 		t.Error("bad number accepted")
 	}
 	t.Setenv("AGENT_MAX_STEPS", "")
+	t.Setenv("AGENT_MAX_EVENTS", "10")
+	if _, err := Load(""); err == nil {
+		t.Error("max_events under 100 accepted")
+	}
+	t.Setenv("AGENT_MAX_EVENTS", "500")
+	if c, err := Load(""); err != nil || c.MaxEvents != 500 {
+		t.Errorf("AGENT_MAX_EVENTS=500: %v, %+v", err, c)
+	}
+	t.Setenv("AGENT_MAX_EVENTS", "")
 	t.Setenv("AGENT_MODEL", "missing")
 	if _, err := Load(""); err == nil {
 		t.Error("unknown default model accepted")

@@ -33,6 +33,12 @@ type Config struct {
 	// MaxSteps caps model calls per turn.
 	MaxSteps int `yaml:"max_steps"`
 
+	// MaxEvents is how many events each session keeps for clients to
+	// replay, in memory and on disk. Older streamed text is merged first,
+	// so it covers many turns. The log holds up to twice this before it
+	// compacts.
+	MaxEvents int `yaml:"max_events"`
+
 	// SystemPrompt is added to the built-in system prompt.
 	SystemPrompt string `yaml:"system_prompt"`
 
@@ -69,6 +75,7 @@ func Load(path string) (*Config, error) {
 		Listen:       "127.0.0.1:7700",
 		TokenEnv:     "AGENT_TOKEN",
 		MaxSteps:     50,
+		MaxEvents:    10000,
 		MemoryDir:    "data/memory",
 		SessionsDir:  "data/sessions",
 		MaxReadBytes: 256 * 1024,
@@ -122,6 +129,7 @@ const (
 	EnvListen       = "AGENT_LISTEN"
 	EnvModel        = "AGENT_MODEL" // name of the default model
 	EnvMaxSteps     = "AGENT_MAX_STEPS"
+	EnvMaxEvents    = "AGENT_MAX_EVENTS"
 	EnvSystemPrompt = "AGENT_SYSTEM_PROMPT"
 	EnvMemoryDir    = "AGENT_MEMORY_DIR"
 	EnvSessionsDir  = "AGENT_SESSIONS_DIR"
@@ -162,6 +170,11 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
 		return err
 	}
 	c.MaxSteps = int(steps)
+	events := int64(c.MaxEvents)
+	if err := num(EnvMaxEvents, &events); err != nil {
+		return err
+	}
+	c.MaxEvents = int(events)
 
 	if v, ok := lookup(EnvToolsEnabled); ok {
 		c.Tools.Enabled = nil
@@ -177,6 +190,9 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
 func (c *Config) validate() error {
 	if c.MaxSteps <= 0 {
 		return fmt.Errorf("max_steps must be positive")
+	}
+	if c.MaxEvents < 100 {
+		return fmt.Errorf("max_events must be at least 100")
 	}
 	names := map[string]bool{}
 	for i := range c.Models {

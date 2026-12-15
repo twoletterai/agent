@@ -4,9 +4,11 @@ package session
 //
 //	<dir>/<id>/meta.json      id, current model, created time
 //	<dir>/<id>/history.jsonl  the conversation, one change per line
-//	<dir>/<id>/events.jsonl   the event log, one event per line
+//	<dir>/<id>/events.jsonl   the event log, one event per line; rewritten
+//	                          when the log compacts (see Log)
 //
-// Both .jsonl files are only ever appended to, so a crash can at worst cut
+// Both .jsonl files are appended to (events.jsonl is also replaced whole
+// by a rename), so a crash can at worst cut
 // off the last line, which loading skips. history.jsonl holds two kinds
 // of line: {"append": message} adds a message, {"extend": [blocks]} adds
 // blocks to the last message (the session merges user input into a user
@@ -236,6 +238,48 @@ func (f *files) appendEvent(e Event) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return writeLine(f.events, e)
+}
+
+// replaceEvents rewrites events.jsonl to hold just events, through a
+// temporary file and a rename, so a crash leaves the old or the new file.
+func (f *files) replaceEvents(events []Event) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := filepath.Join(f.dir, "events.jsonl")
+	tmp, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(tmp)
+	for _, e := range events {
+		if err = writeLine(w, e); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = w.Flush()
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(path+".tmp", path)
+	}
+	if err != nil {
+		os.Remove(path + ".tmp")
+		return err
+	}
+	// The open handle still points at the old, now unlinked, file.
+	next, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	f.events.Close()
+	f.events = next
+	return nil
 }
 
 func (f *files) setModel(model string) error {
