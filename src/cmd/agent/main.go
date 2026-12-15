@@ -1,8 +1,8 @@
 // Command agent runs the edge agent server.
 //
 //	agent [-config agent.yaml]                     serve
-//	agent [-config agent.yaml] plugin list         list plugins found
-//	agent [-config agent.yaml] plugin setup NAME   show and run a plugin's setup script
+//	agent [-config agent.yaml] tool list           list tool packages found
+//	agent [-config agent.yaml] tool setup NAME     show and run a tool package's setup script
 package main
 
 import (
@@ -21,12 +21,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/twoletterai/agent/internal/config"
-	"github.com/twoletterai/agent/internal/llm"
-	"github.com/twoletterai/agent/internal/plugin"
-	"github.com/twoletterai/agent/internal/server"
-	"github.com/twoletterai/agent/internal/session"
-	"github.com/twoletterai/agent/internal/tools"
+	"github.com/twoletterai/agent/src/internal/config"
+	"github.com/twoletterai/agent/src/internal/llm"
+	"github.com/twoletterai/agent/src/internal/server"
+	"github.com/twoletterai/agent/src/internal/session"
+	"github.com/twoletterai/agent/src/internal/toolpkg"
+	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 func main() {
@@ -45,8 +45,8 @@ func main() {
 	}
 
 	args := flag.Args()
-	if len(args) > 0 && args[0] == "plugin" {
-		pluginCmd(cfg, args[1:])
+	if len(args) > 0 && args[0] == "tool" {
+		toolCmd(cfg, args[1:])
 		return
 	}
 	if len(args) > 0 && args[0] != "serve" {
@@ -87,11 +87,11 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 		}
 	}
 
-	plugins, err := plugin.LoadAll(cfg.Plugins.Dir, cfg.Plugins.Enabled)
+	pkgs, err := toolpkg.LoadAll(cfg.Tools.Dir, cfg.Tools.Enabled)
 	if err != nil {
 		return err
 	}
-	for _, p := range plugins {
+	for _, p := range pkgs {
 		ts, err := p.Start(ctx, log)
 		if err != nil {
 			return err
@@ -100,7 +100,7 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 			return err
 		}
 		defer p.Close()
-		log.Info("plugin loaded", "plugin", p.Name, "kind", p.Kind, "tools", len(ts))
+		log.Info("tool package loaded", "package", p.Name, "kind", p.Kind, "tools", len(ts))
 	}
 
 	agent := &session.Agent{
@@ -112,7 +112,7 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 			MaxTokens: cfg.MaxTokens,
 			MaxSteps:  cfg.MaxSteps,
 		},
-		System: func() string { return systemPrompt(cfg, mem, fsys, plugins) },
+		System: func() string { return systemPrompt(cfg, mem, fsys, pkgs) },
 	}
 	hub := session.NewHub(agent)
 	defer hub.Close()
@@ -138,7 +138,7 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 	return nil
 }
 
-func systemPrompt(cfg *config.Config, mem *tools.Memory, fsys *tools.FS, plugins []*plugin.Plugin) string {
+func systemPrompt(cfg *config.Config, mem *tools.Memory, fsys *tools.FS, pkgs []*toolpkg.Package) string {
 	host, _ := os.Hostname()
 	var b strings.Builder
 	fmt.Fprintf(&b, `You are an agent running on the machine %q (%s/%s). People and programs send you requests over a connection; your text replies are streamed back to them.
@@ -158,11 +158,11 @@ You have your own memory directory, which persists between sessions. Save what y
 		}
 	}
 
-	for _, p := range plugins {
+	for _, p := range pkgs {
 		if p.InstructionsText == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "\n\n<plugin name=%q>\n%s\n</plugin>", p.Name, strings.TrimSpace(p.InstructionsText))
+		fmt.Fprintf(&b, "\n\n<tool_package name=%q>\n%s\n</tool_package>", p.Name, strings.TrimSpace(p.InstructionsText))
 	}
 
 	if cfg.SystemPrompt != "" {
@@ -175,22 +175,22 @@ You have your own memory directory, which persists between sessions. Save what y
 	return b.String()
 }
 
-func pluginCmd(cfg *config.Config, args []string) {
+func toolCmd(cfg *config.Config, args []string) {
 	if len(args) == 0 {
-		fail(errors.New("usage: agent plugin list | agent plugin setup NAME [-yes]"))
+		fail(errors.New("usage: agent tool list | agent tool setup NAME [-yes]"))
 	}
 	switch args[0] {
 	case "list":
-		entries, _ := os.ReadDir(cfg.Plugins.Dir)
+		entries, _ := os.ReadDir(cfg.Tools.Dir)
 		enabled := map[string]bool{}
-		for _, n := range cfg.Plugins.Enabled {
+		for _, n := range cfg.Tools.Enabled {
 			enabled[n] = true
 		}
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
 			}
-			p, err := plugin.Load(filepath.Join(cfg.Plugins.Dir, e.Name()))
+			p, err := toolpkg.Load(filepath.Join(cfg.Tools.Dir, e.Name()))
 			if err != nil {
 				fmt.Printf("%-16s INVALID: %v\n", e.Name(), err)
 				continue
@@ -206,11 +206,11 @@ func pluginCmd(cfg *config.Config, args []string) {
 		fs := flag.NewFlagSet("setup", flag.ExitOnError)
 		yes := fs.Bool("yes", false, "run without asking")
 		if len(args) < 2 {
-			fail(errors.New("usage: agent plugin setup NAME [-yes]"))
+			fail(errors.New("usage: agent tool setup NAME [-yes]"))
 		}
 		name := args[1]
 		fs.Parse(args[2:])
-		p, err := plugin.Load(filepath.Join(cfg.Plugins.Dir, name))
+		p, err := toolpkg.Load(filepath.Join(cfg.Tools.Dir, name))
 		if err != nil {
 			fail(err)
 		}
@@ -219,10 +219,10 @@ func pluginCmd(cfg *config.Config, args []string) {
 			fail(err)
 		}
 		if path == "" {
-			fmt.Printf("plugin %s has no setup script\n", p.Name)
+			fmt.Printf("tool package %s has no setup script\n", p.Name)
 			return
 		}
-		fmt.Printf("Setup script for plugin %s (%s):\n\n%s\n", p.Name, path, script)
+		fmt.Printf("Setup script for tool package %s (%s):\n\n%s\n", p.Name, path, script)
 		if !*yes {
 			fmt.Print("Run it on this machine? [y/N] ")
 			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -236,6 +236,6 @@ func pluginCmd(cfg *config.Config, args []string) {
 		}
 
 	default:
-		fail(fmt.Errorf("unknown plugin command %q", args[0]))
+		fail(fmt.Errorf("unknown tool command %q", args[0]))
 	}
 }

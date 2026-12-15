@@ -18,7 +18,7 @@ type ServerTool struct {
 	Handler Handler
 }
 
-// Server describes a plugin's tools.
+// Server describes the tools one process offers.
 type Server struct {
 	Name    string
 	Version string

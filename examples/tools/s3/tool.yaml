@@ -1,6 +1,6 @@
-# TEMPLATE: an S3 plugin that wraps an existing MCP server.
-# Copy this directory into plugins/, set run.command and run.args to the S3
-# MCP server you choose, then add "s3" to plugins.enabled in agent.yaml.
+# TEMPLATE: an S3 tool package that wraps an existing MCP server.
+# Copy this directory into your tools directory, set run.command and run.args
+# to the S3 MCP server you choose, then add "s3" to tools.enabled in agent.yaml.
 name: s3
 version: 0.1.0
 description: Read and write objects in S3 buckets
@@ -19,5 +19,5 @@ secrets:
   - AWS_ACCESS_KEY_ID
   - AWS_SECRET_ACCESS_KEY
 # Shown to a person and run only with their approval:
-#   agent plugin setup s3
+#   agent tool setup s3
 setup: setup.sh

@@ -1,24 +1,26 @@
 GOOS   ?= $(shell go env GOOS)
 GOARCH ?= $(shell go env GOARCH)
+BIN    := $(CURDIR)/bin
 
-.PHONY: all build plugins test run clean
+.PHONY: all build examples test run clean
 
-all: build plugins
+all: build examples
 
+# The agent and its terminal client, from src/.
 build:
-	go build -o bin/agent ./cmd/agent
-	go build -o bin/agentctl ./cmd/agentctl
+	cd src && go build -o $(BIN)/agent ./cmd/agent
+	cd src && go build -o $(BIN)/agentctl ./cmd/agentctl
 
-# Each Go plugin is built to plugins/<name>/bin/<os>-<arch>/<name>.
-plugins:
-	GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o plugins/hostinfo/bin/$(GOOS)-$(GOARCH)/hostinfo ./plugins/hostinfo
+# Example tool packages are built to examples/tools/<name>/bin/<os>-<arch>/<name>.
+examples:
+	cd examples/tools/hostinfo && GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o bin/$(GOOS)-$(GOARCH)/hostinfo .
 
 test:
-	go test -race ./...
+	cd src && go test -race ./...
 
 run: all
 	mkdir -p data/shared
-	./bin/agent -config agent.yaml
+	$(BIN)/agent -config agent.yaml
 
 clean:
-	rm -rf bin plugins/*/bin
+	rm -rf bin examples/tools/*/bin

@@ -9,7 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/twoletterai/agent/internal/tools"
+	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // Config is agent.yaml.
@@ -32,10 +32,12 @@ type Config struct {
 	Files        []tools.Root `yaml:"files"`
 	MaxReadBytes int64        `yaml:"max_read_bytes"`
 
-	Plugins struct {
+	// Tools are tool packages: directories holding tool.yaml. Only the
+	// packages named in Enabled run.
+	Tools struct {
 		Dir     string   `yaml:"dir"`
 		Enabled []string `yaml:"enabled"`
-	} `yaml:"plugins"`
+	} `yaml:"tools"`
 
 	// Token is read from TokenEnv at load time.
 	Token string `yaml:"-"`
@@ -54,7 +56,7 @@ func Load(path string) (*Config, error) {
 		MemoryDir:    "data/memory",
 		MaxReadBytes: 256 * 1024,
 	}
-	c.Plugins.Dir = "plugins"
+	c.Tools.Dir = "tools"
 
 	base := "."
 	if path != "" {
@@ -74,7 +76,7 @@ func Load(path string) (*Config, error) {
 		return filepath.Join(base, p)
 	}
 	c.MemoryDir = rel(c.MemoryDir)
-	c.Plugins.Dir = rel(c.Plugins.Dir)
+	c.Tools.Dir = rel(c.Tools.Dir)
 	for i := range c.Files {
 		c.Files[i].Path = rel(c.Files[i].Path)
 	}

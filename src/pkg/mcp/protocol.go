@@ -1,9 +1,9 @@
 // Package mcp is a minimal implementation of the Model Context Protocol over
 // newline-delimited JSON-RPC on stdin/stdout. It covers what the agent needs
-// from a tool plugin: initialize, tools/list, tools/call and cancellation.
+// from a tool package: initialize, tools/list, tools/call and cancellation.
 //
-// The agent uses Client to talk to plugin processes. Plugins written in Go can
-// use Serve to expose tools without pulling in a larger SDK; plugins in other
+// The agent uses Client to talk to tool processes. Tools written in Go can
+// use Serve to expose themselves without pulling in a larger SDK; tools in other
 // languages can use any MCP server library that speaks the stdio transport.
 package mcp
 

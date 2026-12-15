@@ -1,4 +1,4 @@
 /bin/
-/plugins/*/bin/
+/examples/tools/*/bin/
 /data/
 /agent.yaml

@@ -24,8 +24,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"github.com/twoletterai/agent/internal/session"
-	"github.com/twoletterai/agent/internal/tools"
+	"github.com/twoletterai/agent/src/internal/session"
+	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // Server routes requests to sessions.

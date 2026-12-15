@@ -24,8 +24,9 @@ files:
 #    write: false
 max_read_bytes: 262144
 
-plugins:
-  dir: plugins
-  # Only plugins named here run, so adding a folder never runs code by itself.
+# Tool packages: each directory under dir holds a tool.yaml. Only packages
+# named in enabled run, so adding a folder never runs code by itself.
+tools:
+  dir: examples/tools
   enabled:
     - hostinfo

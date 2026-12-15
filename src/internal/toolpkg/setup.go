@@ -1,4 +1,4 @@
-package plugin
+package toolpkg
 
 import (
 	"context"
@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 )
 
-// SetupScript returns the path and contents of the plugin's setup script,
+// SetupScript returns the path and contents of the package's setup script,
 // or "" if it has none.
-func (p *Plugin) SetupScript() (string, string, error) {
+func (p *Package) SetupScript() (string, string, error) {
 	if p.Setup == "" {
 		return "", "", nil
 	}
@@ -22,19 +22,19 @@ func (p *Plugin) SetupScript() (string, string, error) {
 	return path, string(b), nil
 }
 
-// RunSetup runs the setup script with the plugin's environment. Callers must
+// RunSetup runs the setup script with the package's environment. Callers must
 // have shown the script to a person and had it approved first.
-func (p *Plugin) RunSetup(ctx context.Context) error {
+func (p *Package) RunSetup(ctx context.Context) error {
 	path, _, err := p.SetupScript()
 	if err != nil {
 		return err
 	}
 	if path == "" {
-		return fmt.Errorf("plugin %s has no setup script", p.Name)
+		return fmt.Errorf("tool package %s has no setup script", p.Name)
 	}
 	cmd := exec.CommandContext(ctx, "sh", path)
 	cmd.Dir = p.Dir
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "PLUGIN_DIR="+p.Dir)
+	cmd.Env = append(os.Environ(), "TOOL_DIR="+p.Dir)
 	return cmd.Run()
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prepare this host for the S3 plugin. Edit to match the server you chose.
+# Prepare this host for the S3 tool package. Edit to match the server you chose.
 set -eu
 if ! command -v uvx >/dev/null 2>&1; then
   echo "Installing uv (provides uvx)..."

@@ -3,13 +3,28 @@
 An edge AI agent with personas, memory, etc.
 
 A single Go binary that runs on a machine. It has its own memory directory,
-access only to the files you allow, and tools that come from plugins. Clients
-connect over WebSocket and can keep talking to the agent while it works.
+access only to the files you allow, and tools that come from tool packages.
+Clients connect over WebSocket and can keep talking to the agent while it
+works.
+
+## Layout
+
+```
+src/                  the agent (one Go module)
+  cmd/agent           the server
+  cmd/agentctl        a terminal client
+  internal/           sessions, built-in tools, tool package loader, server
+  pkg/mcp             minimal MCP client and server, for Go tool packages
+examples/tools/       example tool packages
+  hostinfo/           a working Go tool package (its own Go module)
+  s3/                 a template that wraps an existing S3 MCP server
+agent.example.yaml    example config
+```
 
 ## Quick start
 
 ```bash
-make all                      # builds bin/agent, bin/agentctl and the example plugin
+make all                      # builds bin/agent, bin/agentctl and the example tools
 cp agent.example.yaml agent.yaml
 mkdir -p data/shared
 ant auth login                # or: export ANTHROPIC_API_KEY=...
@@ -38,18 +53,18 @@ typing:
 client ──WebSocket──▶ server ──▶ session ──▶ Claude API (streaming)
                                     │
                                     ├── built-in tools: files (allowlist), memory
-                                    └── plugin tools ──stdio MCP──▶ plugin processes
+                                    └── tool packages ──stdio MCP──▶ tool processes
 ```
 
-- **Session** (`internal/session`): one conversation. It keeps a numbered
+- **Session** (`src/internal/session`): one conversation. It keeps a numbered
   event log, so a client that drops can reconnect with `?since=<seq>` and
   miss nothing. Between every model call and tool call it checks for new
   messages; that checkpoint is what lets the agent change course mid-task.
-- **Tools** (`internal/tools`): `list_files`, `read_file` and `write_file`
+- **Built-in tools** (`src/internal/tools`): `list_files`, `read_file` and `write_file`
   only reach paths under `files:` in the config, checked after following
   symlinks, with write access per root. `memory_*` tools manage the agent's
   own notes; `MEMORY.md` is loaded into every new session.
-- **Plugins** (`internal/plugin`): see below.
+- **Tool packages** (`src/internal/toolpkg`): see below.
 
 ## Protocol
 
@@ -82,10 +97,11 @@ GET  /v1/tools                        the tools the model can call
 GET  /healthz
 ```
 
-## Plugins
+## Tool packages
 
-A plugin is a directory in `plugins/` with a `plugin.yaml`. It runs only if
-`plugins.enabled` in `agent.yaml` names it.
+Every tool beyond the built-in ones comes from a tool package: a directory
+with a `tool.yaml`. A package runs only if `tools.enabled` in `agent.yaml`
+names it, and the agent looks for packages in `tools.dir`.
 
 ```yaml
 name: s3
@@ -97,27 +113,28 @@ secrets: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY]
 setup:   setup.sh
 ```
 
-- **mcp** plugins are separate processes that speak the
+- **mcp** packages are separate processes that speak the
   [Model Context Protocol](https://modelcontextprotocol.io) on stdin and
   stdout, so they can be written in any language, and existing MCP servers
-  work as plugins. Their tools appear to the model as `<plugin>__<tool>`. A
-  plugin that crashes is restarted on its next call; an interrupt sends it
-  an MCP cancellation.
-- **INSTRUCTIONS.md** in a plugin is added to the system prompt, to teach
-  the model when and how to use it.
-- **secrets** are copied from the agent's environment into that plugin's
-  process only. The plugin gets no other environment beyond `PATH`, `HOME`,
-  `LANG`, `TMPDIR` and `USER`. The model never sees secret values.
-- **setup** scripts never run automatically. `agent plugin setup NAME`
-  prints the script and asks before running it.
+  work as tool packages. One package can offer several tools; they appear
+  to the model as `<package>__<tool>`. A process that crashes is restarted
+  on its next call; an interrupt sends it an MCP cancellation.
+- **INSTRUCTIONS.md** in a package is added to the system prompt, to teach
+  the model when and how to use its tools.
+- **secrets** are copied from the agent's environment into that package's
+  process only. It gets no other environment beyond `PATH`, `HOME`, `LANG`,
+  `TMPDIR` and `USER`. The model never sees secret values.
+- **setup** scripts never run automatically. `agent tool setup NAME` prints
+  the script and asks before running it.
 
-`plugins/hostinfo` is a working example in Go, using the small MCP server
-helper in `pkg/mcp`. `examples/plugins/s3` is a template for wrapping an
-existing S3 MCP server.
+`examples/tools/hostinfo` is a working example in Go. It has its own
+`go.mod` and uses the small MCP helper in `src/pkg/mcp`, the same way a
+tool package in a separate repository would. `examples/tools/s3` is a
+template for wrapping an existing S3 MCP server.
 
 ```bash
-./bin/agent plugin list
-./bin/agent plugin setup s3
+./bin/agent tool list
+./bin/agent tool setup s3
 ```
 
 ## Security defaults
@@ -142,13 +159,13 @@ declines on policy grounds is retried on a fallback model in the same call.
   restarts.
 - No context compaction yet, so a very long session will eventually hit the
   context window.
-- No checksums or signatures on plugins, and no per-plugin network limits.
+- No checksums or signatures on tool packages, and no per-package network limits.
 - No approval step for dangerous tool calls (for example, overwriting a
   file).
-- The `hostinfo` plugin's `disk_free` tool builds on Linux and macOS only.
+- The `hostinfo` example's `disk_free` tool builds on Linux and macOS only.
 
 ## Development
 
 ```bash
-make test        # go test -race ./...
+make test        # go test -race ./... in src/
 ```

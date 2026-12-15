@@ -12,7 +12,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 
-	"github.com/twoletterai/agent/internal/tools"
+	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // Model streams one model response. onText receives text as it arrives.

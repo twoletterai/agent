@@ -1,5 +1,5 @@
-// Command hostinfo is an example MCP plugin. It tells the agent about the
-// machine it runs on. Build it with `make plugins`.
+// Command hostinfo is an example MCP tool package. It tells the agent about
+// the machine it runs on. Build it with `make examples`.
 package main
 
 import (
@@ -10,7 +10,7 @@ import (
 	"runtime"
 	"syscall"
 
-	"github.com/twoletterai/agent/pkg/mcp"
+	"github.com/twoletterai/agent/src/pkg/mcp"
 )
 
 func main() {

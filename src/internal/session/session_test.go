@@ -10,7 +10,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 
-	"github.com/twoletterai/agent/internal/tools"
+	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // fakeModel replays scripted responses and records each request's messages.

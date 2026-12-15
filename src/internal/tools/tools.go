@@ -1,5 +1,5 @@
 // Package tools holds the tools the model can call: the built-in file and
-// memory tools, and adapters for tools served by plugins.
+// memory tools, and adapters for tools served by tool packages.
 package tools
 
 import (

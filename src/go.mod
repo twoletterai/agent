@@ -1,4 +1,4 @@
-module github.com/twoletterai/agent
+module github.com/twoletterai/agent/src
 
 go 1.26
 
