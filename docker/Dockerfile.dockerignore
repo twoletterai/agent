@@ -1,0 +1,5 @@
+.git
+bin
+data
+agent.yaml
+examples/tools/*/bin

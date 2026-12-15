@@ -19,6 +19,8 @@ examples/tools/       example tool packages
   hostinfo/           a working Go tool package (its own Go module)
   s3/                 a template that wraps an existing S3 MCP server
 agent.example.yaml    example config
+docker/               Dockerfile and the config used in the image
+docker-compose.yaml   how to run it with Docker Compose
 ```
 
 ## Quick start
@@ -46,6 +48,29 @@ typing:
 | `/i text`     | **interrupt**: stop now, then handle this instead |
 | `/q text`     | **queue**: handle after the current task, as its own turn |
 | `/stop`       | interrupt with no new message |
+
+## Docker
+
+```bash
+export AGENT_TOKEN=$(openssl rand -hex 32)   # clients send this token
+export ANTHROPIC_API_KEY=...                 # Claude API key
+docker compose up --build -d
+AGENT_TOKEN=$AGENT_TOKEN ./bin/agentctl      # or: docker compose exec agent agentctl
+```
+
+`docker/Dockerfile` builds the agent, `agentctl` and the example tool
+packages into a small Debian image that runs as a non-root user. Inside the
+container the agent listens on all interfaces, so it refuses to start
+without `AGENT_TOKEN`; Compose publishes the port on `127.0.0.1` only. The
+agent's memory and shared files live in the `agent-data` volume at `/data`.
+The config is `docker/agent.yaml`; `docker-compose.yaml` shows how to mount
+your own config, tool packages or shared files.
+
+To build the image on its own:
+
+```bash
+docker build -f docker/Dockerfile -t twoletterai/agent .
+```
 
 ## How it fits together
 

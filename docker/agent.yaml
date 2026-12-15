@@ -1,0 +1,23 @@
+# Config used inside the Docker image. Mount your own over
+# /etc/agent/agent.yaml to change it.
+
+# All interfaces, so the port can be published. A client token in
+# $AGENT_TOKEN is required for this.
+listen: 0.0.0.0:7700
+token_env: AGENT_TOKEN
+
+model: claude-opus-5-5
+effort: high
+max_tokens: 64000
+max_steps: 50
+
+memory_dir: /data/memory
+
+files:
+  - path: /data/shared
+    write: true
+
+tools:
+  dir: /opt/agent/tools
+  enabled:
+    - hostinfo

@@ -1,0 +1,55 @@
+# Run the agent in Docker:
+#
+#   export AGENT_TOKEN=$(openssl rand -hex 32)   # clients send this token
+#   export ANTHROPIC_API_KEY=...                 # Claude API key
+#   docker compose up --build
+#
+# Then connect from this machine:
+#
+#   AGENT_TOKEN=$AGENT_TOKEN ./bin/agentctl
+#
+# or from inside the container:
+#
+#   docker compose exec agent agentctl
+
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: twoletterai/agent:dev
+    restart: unless-stopped
+
+    # Published on this machine's loopback only. Change to "7700:7700" to
+    # accept connections from other machines (the token is still required).
+    ports:
+      - "127.0.0.1:7700:7700"
+
+    environment:
+      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN to a client token}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY}
+      # Secrets for tool packages go here too, e.g. for the s3 template:
+      # AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      # AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+
+    volumes:
+      # The agent's memory and its shared files, kept across restarts.
+      - agent-data:/data
+      # To give the agent files from this machine instead, mount a directory
+      # the container's user (uid 10001) can write to:
+      # - ./shared:/data/shared
+      # To use your own config or tool packages:
+      # - ./agent.yaml:/etc/agent/agent.yaml:ro
+      # - ./tools:/opt/agent/tools:ro
+
+    # Hardening: the agent writes only to /data (and tools to /tmp).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  agent-data:
