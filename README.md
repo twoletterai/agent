@@ -84,6 +84,7 @@ environment variables override the file when set:
 | `AGENT_MAX_STEPS` | `max_steps` |
 | `AGENT_SYSTEM_PROMPT` | `system_prompt` |
 | `AGENT_MEMORY_DIR` | `memory_dir` |
+| `AGENT_SESSIONS_DIR` | `sessions_dir`; set but empty keeps sessions in memory only |
 | `AGENT_TOOLS_DIR` | `tools.dir` |
 | `AGENT_TOOLS_ENABLED` | `tools.enabled`, comma-separated; set but empty enables none |
 
@@ -108,6 +109,24 @@ client ──WebSocket──▶ server ──▶ session ──▶ model (Claude
   event log, so a client that drops can reconnect with `?since=<seq>` and
   miss nothing. Between every model call and tool call it checks for new
   messages; that checkpoint is what lets the agent change course mid-task.
+- **Saved sessions** (`src/internal/session/store.go`): each session is a
+  folder under `sessions_dir` (default `data/sessions`):
+
+  ```
+  data/sessions/<id>/
+    meta.json       id, model, creation time
+    history.jsonl   the conversation sent to the model, one change per line
+    events.jsonl    the event log clients replay with ?since=N
+  ```
+
+  Lines are appended as they happen, so a crash loses at most the line being
+  written; a cut-off last line is dropped on the next start. On startup the
+  agent loads every saved session. If it stopped in the middle of tool
+  calls, those calls get an error result ("the agent restarted") and the
+  turn ends with reason `restarted`, so the history stays valid. Messages
+  that were queued but not yet started are not saved. Files are created
+  with mode 0600 in a 0700 folder. `sessions_dir: ""` keeps sessions in
+  memory only.
 - **Built-in tools** (`src/internal/tools`): `list_files`, `read_file` and `write_file`
   only reach paths under `files:` in the config, checked after following
   symlinks, with write access per root. `memory_*` tools manage the agent's
@@ -143,7 +162,9 @@ Plain HTTP works too, for clients that only need to send a command or check
 the latest output:
 
 ```
+GET  /v1/sessions                     list sessions -> [{"id", "model"}]
 POST /v1/sessions                     create a session; body {"model": ...} optional -> {"id", "model"}
+DELETE /v1/sessions/{id}              stop a session and delete its saved files
 POST /v1/sessions/{id}/input          send one input -> its ack event
 GET  /v1/sessions/{id}/events?since=N events after seq N
 GET  /v1/tools                        the tools the model can call
@@ -246,8 +267,8 @@ trained for tool calling.
 
 ## Not done yet
 
-- Sessions live in memory: history and events are lost when the agent
-  restarts.
+- `events.jsonl` grows with every streamed text chunk and is never trimmed;
+  delete old sessions with `DELETE /v1/sessions/{id}`.
 - No context compaction yet, so a very long session will eventually hit the
   context window.
 - No checksums or signatures on tool packages, and no per-package network limits.

@@ -114,8 +114,8 @@ const (
 
 // Message is one turn of the conversation.
 type Message struct {
-	Role   string
-	Blocks []Block
+	Role   string  `json:"role"`
+	Blocks []Block `json:"blocks"`
 }
 
 // Block types.
@@ -127,20 +127,23 @@ const (
 )
 
 // Block is one piece of a message.
+//
+// Blocks are also how sessions are saved to disk, so the JSON names below
+// are a file format: change them only with a migration.
 type Block struct {
-	Type string
+	Type string `json:"type"`
 
-	Text string // text; tool_result output
+	Text string `json:"text,omitempty"` // text; tool_result output
 
-	ToolUseID string          // tool_use, tool_result
-	ToolName  string          // tool_use
-	Input     json.RawMessage // tool_use
-	IsError   bool            // tool_result
+	ToolUseID string          `json:"tool_use_id,omitempty"` // tool_use, tool_result
+	ToolName  string          `json:"tool_name,omitempty"`   // tool_use
+	Input     json.RawMessage `json:"input,omitempty"`       // tool_use
+	IsError   bool            `json:"is_error,omitempty"`    // tool_result
 
 	// Opaque blocks are kept and sent back, unchanged, only to the provider
 	// that produced them. Claude's thinking blocks must be returned this way.
-	Provider string
-	Raw      json.RawMessage
+	Provider string          `json:"provider,omitempty"`
+	Raw      json.RawMessage `json:"raw,omitempty"`
 }
 
 // Stop reasons.

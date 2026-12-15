@@ -36,7 +36,10 @@ type Config struct {
 	// SystemPrompt is added to the built-in system prompt.
 	SystemPrompt string `yaml:"system_prompt"`
 
-	MemoryDir    string       `yaml:"memory_dir"`
+	MemoryDir string `yaml:"memory_dir"`
+	// SessionsDir is where conversations are saved, so they survive a
+	// restart. Set it to "" to keep sessions in memory only.
+	SessionsDir  string       `yaml:"sessions_dir"`
 	Files        []tools.Root `yaml:"files"`
 	MaxReadBytes int64        `yaml:"max_read_bytes"`
 
@@ -67,6 +70,7 @@ func Load(path string) (*Config, error) {
 		TokenEnv:     "AGENT_TOKEN",
 		MaxSteps:     50,
 		MemoryDir:    "data/memory",
+		SessionsDir:  "data/sessions",
 		MaxReadBytes: 256 * 1024,
 	}
 	c.Tools.Dir = "tools"
@@ -91,6 +95,7 @@ func Load(path string) (*Config, error) {
 		return filepath.Join(base, p)
 	}
 	c.MemoryDir = rel(c.MemoryDir)
+	c.SessionsDir = rel(c.SessionsDir)
 	c.Tools.Dir = rel(c.Tools.Dir)
 	for i := range c.Files {
 		c.Files[i].Path = rel(c.Files[i].Path)
@@ -119,6 +124,7 @@ const (
 	EnvMaxSteps     = "AGENT_MAX_STEPS"
 	EnvSystemPrompt = "AGENT_SYSTEM_PROMPT"
 	EnvMemoryDir    = "AGENT_MEMORY_DIR"
+	EnvSessionsDir  = "AGENT_SESSIONS_DIR"
 	EnvToolsDir     = "AGENT_TOOLS_DIR"
 	EnvToolsEnabled = "AGENT_TOOLS_ENABLED" // comma-separated; set but empty enables none
 )
@@ -149,6 +155,7 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
 	str(EnvModel, &c.DefaultModel)
 	str(EnvSystemPrompt, &c.SystemPrompt)
 	str(EnvMemoryDir, &c.MemoryDir)
+	str(EnvSessionsDir, &c.SessionsDir)
 	str(EnvToolsDir, &c.Tools.Dir)
 	steps := int64(c.MaxSteps)
 	if err := num(EnvMaxSteps, &steps); err != nil {

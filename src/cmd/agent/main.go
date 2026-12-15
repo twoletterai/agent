@@ -114,8 +114,23 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 		MaxSteps: cfg.MaxSteps,
 		System:   func() string { return systemPrompt(cfg, mem, fsys, pkgs) },
 	}
-	hub := session.NewHub(agent)
+	var store *session.Store
+	if cfg.SessionsDir != "" {
+		if store, err = session.OpenStore(cfg.SessionsDir); err != nil {
+			return err
+		}
+	}
+	hub := session.NewHub(agent, store)
 	defer hub.Close()
+	loaded, errs := hub.Restore()
+	for _, err := range errs {
+		log.Warn("could not load saved session", "err", err)
+	}
+	if store != nil {
+		log.Info("sessions saved to disk", "dir", cfg.SessionsDir, "restored", loaded)
+	} else {
+		log.Info("sessions kept in memory only")
+	}
 
 	if cfg.Token == "" {
 		log.Warn("no client token set; only local connections are accepted", "env", cfg.TokenEnv)

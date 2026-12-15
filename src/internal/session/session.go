@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/twoletterai/agent/src/internal/llm"
 	"github.com/twoletterai/agent/src/internal/tools"
@@ -74,16 +75,20 @@ type Session struct {
 	queue   []pendingMsg // each becomes a later turn
 	closed  bool
 
-	// Touched only by the run goroutine.
+	saveErr atomic.Bool // a save error was reported
+
+	// Touched only by the run goroutine (and by restore, before it starts).
 	history []llm.Message
+
+	files *files // nil when sessions are not saved
 
 	wake chan struct{}
 	stop chan struct{}
 	done chan struct{}
 }
 
-// New creates a session using model (the agent's default if empty) and
-// starts its worker.
+// New creates an in-memory session using model (the agent's default if
+// empty) and starts its worker.
 func New(id string, a *Agent, model string) (*Session, error) {
 	if model == "" {
 		model = a.Models.Default()
@@ -91,7 +96,13 @@ func New(id string, a *Agent, model string) (*Session, error) {
 	if _, err := a.Models.Get(model); err != nil {
 		return nil, err
 	}
-	s := &Session{
+	s := newSession(id, a, model)
+	go s.run()
+	return s, nil
+}
+
+func newSession(id string, a *Agent, model string) *Session {
+	return &Session{
 		ID:     id,
 		Log:    NewLog(10000),
 		agent:  a,
@@ -101,8 +112,45 @@ func New(id string, a *Agent, model string) (*Session, error) {
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
-	go s.run()
-	return s, nil
+}
+
+// attach saves the session through f from now on.
+func (s *Session) attach(f *files) {
+	s.files = f
+	s.Log.sink = func(e Event) {
+		if err := f.appendEvent(e); err != nil {
+			s.saveFailed(err)
+		}
+	}
+}
+
+// saveFailed reports a write error once per session, so a full disk does
+// not flood the log. The session carries on in memory.
+func (s *Session) saveFailed(err error) {
+	if s.saveErr.CompareAndSwap(false, true) {
+		go s.emit(Event{Type: EvError, Text: "could not save this session to disk; it continues in memory only: " + err.Error()})
+	}
+}
+
+// addMessage appends a message to the history and saves it.
+func (s *Session) addMessage(m llm.Message) {
+	s.history = append(s.history, m)
+	if s.files != nil {
+		if err := s.files.appendMessage(m); err != nil {
+			s.saveFailed(err)
+		}
+	}
+}
+
+// extendLast adds blocks to the last message and saves them.
+func (s *Session) extendLast(blocks []llm.Block) {
+	last := &s.history[len(s.history)-1]
+	last.Blocks = append(last.Blocks, blocks...)
+	if s.files != nil {
+		if err := s.files.extendLast(blocks); err != nil {
+			s.saveFailed(err)
+		}
+	}
 }
 
 // Model returns the name of the model the session is using.
@@ -126,6 +174,9 @@ func (s *Session) Close() {
 	s.mu.Unlock()
 	close(s.stop)
 	<-s.done
+	if s.files != nil {
+		s.files.close()
+	}
 }
 
 // Submit hands a client input to the session. It never blocks on the
@@ -242,6 +293,11 @@ func (s *Session) takePending() []pendingMsg {
 		if m.model != "" && m.model != s.model {
 			s.model = m.model
 			s.Log.Append(Event{Type: EvModel, Model: m.model})
+			if s.files != nil {
+				if err := s.files.setModel(m.model); err != nil {
+					s.saveFailed(err)
+				}
+			}
 		}
 	}
 	return p
@@ -272,10 +328,10 @@ func (s *Session) appendUser(blocks []llm.Block) {
 		return
 	}
 	if n := len(s.history); n > 0 && s.history[n-1].Role == llm.RoleUser {
-		s.history[n-1].Blocks = append(s.history[n-1].Blocks, blocks...)
+		s.extendLast(blocks)
 		return
 	}
-	s.history = append(s.history, llm.Message{Role: llm.RoleUser, Blocks: blocks})
+	s.addMessage(llm.Message{Role: llm.RoleUser, Blocks: blocks})
 }
 
 func (s *Session) request() llm.Request {
@@ -323,7 +379,7 @@ func (s *Session) runTurn(ctx context.Context) {
 			s.emit(Event{Type: EvTurnEnd, Reason: "refusal"})
 			return
 		}
-		s.history = append(s.history, resp.Message)
+		s.addMessage(resp.Message)
 
 		var results []llm.Block
 		if uses := resp.ToolUses(); len(uses) > 0 {

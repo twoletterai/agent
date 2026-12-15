@@ -39,6 +39,10 @@ system_prompt: ""
 # The agent's own notes. MEMORY.md here is loaded into every new session.
 memory_dir: data/memory
 
+# Saved sessions (history and event log), restored when the agent restarts.
+# "" keeps sessions in memory only.
+sessions_dir: data/sessions
+
 # The file allowlist. Everything else on the machine is off limits.
 files:
   - path: ./data/shared

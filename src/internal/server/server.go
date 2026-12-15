@@ -3,7 +3,9 @@
 //	GET  /healthz
 //	GET  /v1/tools                        names and descriptions of the model's tools
 //	GET  /v1/models                       the models clients may choose from
+//	GET  /v1/sessions                     list sessions -> [{"id", "model"}]
 //	POST /v1/sessions                     create a session; body {"model": ...} optional -> {"id", "model"}
+//	DELETE /v1/sessions/{id}              stop a session and delete its saved history
 //	GET  /v1/sessions/{id}/ws?since=N     WebSocket: send Inputs, receive Events
 //	                                      (&model=NAME picks the model of a new session)
 //	POST /v1/sessions/{id}/input          send one Input -> its ack Event
@@ -18,6 +20,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -46,7 +49,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /v1/tools", s.auth(s.listTools))
 	mux.HandleFunc("GET /v1/models", s.auth(s.listModels))
+	mux.HandleFunc("GET /v1/sessions", s.auth(s.listSessions))
 	mux.HandleFunc("POST /v1/sessions", s.auth(s.createSession))
+	mux.HandleFunc("DELETE /v1/sessions/{id}", s.auth(s.deleteSession))
 	mux.HandleFunc("GET /v1/sessions/{id}/ws", s.auth(s.websocket))
 	mux.HandleFunc("POST /v1/sessions/{id}/input", s.auth(s.input))
 	mux.HandleFunc("GET /v1/sessions/{id}/events", s.auth(s.events))
@@ -94,6 +99,22 @@ func (s *Server) listTools(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"default": s.Models.Default(), "models": s.Models.List()})
+}
+
+func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.Hub.List())
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
+	if err := s.Hub.Delete(r.PathValue("id")); err != nil {
+		code := 500
+		if errors.Is(err, session.ErrNotFound) {
+			code = 404
+		}
+		http.Error(w, err.Error(), code)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {

@@ -44,6 +44,7 @@ type Log struct {
 	next   int64
 	max    int
 	subs   map[chan Event]struct{}
+	sink   func(Event) // saves each event; may be nil
 }
 
 // NewLog keeps at most max events in memory.
@@ -60,6 +61,9 @@ func (l *Log) Append(e Event) Event {
 	e.Seq = l.next
 	e.Time = time.Now().UTC()
 	l.next++
+	if l.sink != nil {
+		l.sink(e)
+	}
 	l.events = append(l.events, e)
 	if len(l.events) > l.max {
 		l.events = append([]Event(nil), l.events[len(l.events)-l.max:]...)
@@ -73,6 +77,20 @@ func (l *Log) Append(e Event) Event {
 		}
 	}
 	return e
+}
+
+// restore loads saved events (oldest first) and continues numbering after
+// the last one.
+func (l *Log) restore(events []Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(events) > l.max {
+		events = events[len(events)-l.max:]
+	}
+	l.events = append([]Event(nil), events...)
+	if n := len(events); n > 0 {
+		l.next = events[n-1].Seq + 1
+	}
 }
 
 // Since returns the retained events with seq greater than seq.

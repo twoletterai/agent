@@ -21,6 +21,7 @@ default_model: opus
 max_steps: 50
 
 memory_dir: /data/memory
+sessions_dir: /data/sessions
 
 files:
   - path: /data/shared
