@@ -122,7 +122,7 @@ func TestRestoreDropsCutOffLine(t *testing.T) {
 		t.Fatalf("history %+v", s.history)
 	}
 	// The next write starts on a clean line.
-	s.appendUser([]llm.Block{{Type: llm.BlockText, Text: "more"}})
+	s.addUserBlocks([]llm.Block{{Type: llm.BlockText, Text: "more"}})
 	hub.Close()
 	raw, _ := os.ReadFile(path)
 	for i, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -198,7 +198,7 @@ func TestEventFileStaysBounded(t *testing.T) {
 	}
 	l := NewLog(100)
 	l.saver = f
-	l.failed = func(err error) { t.Error(err) }
+	l.onSaveError = func(err error) { t.Error(err) }
 	for turn := 0; turn < 200; turn++ {
 		l.Append(Event{Type: EvTurnStart})
 		for i := 0; i < 20; i++ {

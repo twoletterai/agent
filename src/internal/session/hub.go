@@ -8,8 +8,6 @@ import (
 	"regexp"
 	"sort"
 	"sync"
-
-	"github.com/twoletterai/agent/src/internal/llm"
 )
 
 var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -20,7 +18,7 @@ var ErrNotFound = errors.New("no such session")
 // Hub holds the agent's sessions.
 type Hub struct {
 	agent *Agent
-	store *Store // nil: sessions live in memory only
+	store *Store // nil: sessions are not saved
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -31,8 +29,8 @@ func NewHub(a *Agent, store *Store) *Hub {
 	return &Hub{agent: a, store: store, sessions: map[string]*Session{}}
 }
 
-// Restore loads every saved session. A session that cannot be loaded is
-// skipped and reported; its files are left alone.
+// Restore loads every saved session and starts it. A session that cannot
+// be loaded is skipped and reported; its files are left alone.
 func (h *Hub) Restore() (loaded int, errs []error) {
 	if h.store == nil {
 		return 0, nil
@@ -42,26 +40,11 @@ func (h *Hub) Restore() (loaded int, errs []error) {
 		return 0, []error{err}
 	}
 	for _, id := range ids {
-		f, history, events, err := h.store.load(id)
+		s, err := h.restore(id)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("session %s: %w", id, err))
 			continue
 		}
-		model := f.meta.Model
-		if _, err := h.agent.Models.Get(model); err != nil {
-			model = h.agent.Models.Default() // the model was removed from the config
-		}
-		s := newSession(id, h.agent, model)
-		s.history = history
-		s.Log.restore(events)
-		s.attach(f)
-		s.repairHistory()
-		if model != f.meta.Model {
-			s.emit(Event{Type: EvModel, Model: model, Text: "the session's model " + f.meta.Model + " is no longer configured"})
-			f.setModel(model)
-		}
-		go s.run()
-
 		h.mu.Lock()
 		h.sessions[id] = s
 		h.mu.Unlock()
@@ -70,56 +53,79 @@ func (h *Hub) Restore() (loaded int, errs []error) {
 	return loaded, errs
 }
 
-// repairHistory answers tool calls left without results when the agent
-// stopped mid-turn, so the next request to the model is valid.
-func (s *Session) repairHistory() {
-	n := len(s.history)
-	if n == 0 || s.history[n-1].Role != llm.RoleAssistant {
-		return
+// restore loads one saved session and starts its worker.
+func (h *Hub) restore(id string) (*Session, error) {
+	disk, history, events, err := h.store.load(id)
+	if err != nil {
+		return nil, err
 	}
-	var results []llm.Block
-	for _, b := range s.history[n-1].Blocks {
-		if b.Type == llm.BlockToolUse {
-			results = append(results, llm.Block{Type: llm.BlockToolResult, ToolUseID: b.ToolUseID, IsError: true,
-				Text: "Not finished: the agent restarted while this tool was running. Run it again if it is still needed."})
-		}
+
+	// The session's model may have been removed from the config since.
+	savedModel := disk.meta.Model
+	model := savedModel
+	if _, err := h.agent.Models.Get(model); err != nil {
+		model = h.agent.Models.Default()
 	}
-	if len(results) > 0 {
-		s.addMessage(llm.Message{Role: llm.RoleUser, Blocks: results})
-		s.emit(Event{Type: EvTurnEnd, Reason: "restarted"})
+
+	s := newSession(id, h.agent, model, disk)
+	s.history = history
+	s.Log.restore(events)
+	s.repairHistory()
+
+	if model != savedModel {
+		s.emit(Event{Type: EvModel, Model: model, Text: "the session's model " + savedModel + " is no longer configured"})
+		s.reportSaveError(disk.setModel(model))
 	}
+
+	go s.work()
+	return s, nil
 }
 
-// Get returns a session, creating it if create is set. model is used only
-// when the session is created ("" for the agent's default).
+// Get returns the session with this id. If there is none and create is
+// set, it creates one using model ("" for the agent's default).
 func (h *Hub) Get(id string, create bool, model string) (*Session, error) {
 	if !validID.MatchString(id) {
 		return nil, fmt.Errorf("invalid session id %q", id)
 	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
 	if s, ok := h.sessions[id]; ok {
 		return s, nil
 	}
 	if !create {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
 	}
+	s, err := h.create(id, model)
+	if err != nil {
+		return nil, err
+	}
+	h.sessions[id] = s
+	return s, nil
+}
+
+// create makes a new session, saved if the hub has a store, and starts
+// its worker.
+func (h *Hub) create(id, model string) (*Session, error) {
 	if model == "" {
 		model = h.agent.Models.Default()
 	}
 	if _, err := h.agent.Models.Get(model); err != nil {
 		return nil, err
 	}
-	s := newSession(id, h.agent, model)
+
+	var st storage = memoryOnly{}
 	if h.store != nil {
-		f, err := h.store.create(id, model)
+		disk, err := h.store.create(id, model)
 		if err != nil {
 			return nil, fmt.Errorf("save session: %w", err)
 		}
-		s.attach(f)
+		st = disk
 	}
-	go s.run()
-	h.sessions[id] = s
+
+	s := newSession(id, h.agent, model, st)
+	go s.work()
 	return s, nil
 }
 
