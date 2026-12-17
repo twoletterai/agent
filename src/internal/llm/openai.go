@@ -97,6 +97,26 @@ type oaChunk struct {
 // --- request ---------------------------------------------------------------
 
 func (p *openAIProvider) Stream(ctx context.Context, req Request, onText func(string)) (*Response, error) {
+	httpReq, err := p.newHTTPRequest(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := p.http.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p.cfg.BaseURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("%s: HTTP %d: %s", httpReq.URL, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return readOpenAIStream(resp.Body, onText)
+}
+
+// newHTTPRequest builds the POST to /chat/completions.
+func (p *openAIProvider) newHTTPRequest(ctx context.Context, req Request) (*http.Request, error) {
 	body, err := json.Marshal(oaRequest{
 		Model:     p.cfg.Model,
 		Messages:  toOpenAIMessages(req),
@@ -107,6 +127,7 @@ func (p *openAIProvider) Stream(ctx context.Context, req Request, onText func(st
 	if err != nil {
 		return nil, err
 	}
+
 	url := strings.TrimRight(p.cfg.BaseURL, "/") + "/chat/completions"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -117,103 +138,107 @@ func (p *openAIProvider) Stream(ctx context.Context, req Request, onText func(st
 	if p.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
-
-	resp, err := p.http.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", p.cfg.BaseURL, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("%s: HTTP %d: %s", url, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return readOpenAIStream(resp.Body, onText)
+	return httpReq, nil
 }
 
-// toOpenAIMessages flattens the neutral conversation. Tool results become
-// their own "tool" messages, which must directly follow the assistant
-// message that made the calls; any user text in the same turn follows them.
+// toOpenAIMessages turns the conversation into Chat Completions messages.
 func toOpenAIMessages(req Request) []oaMessage {
 	var out []oaMessage
 	if req.System != "" {
 		out = append(out, oaMessage{Role: "system", Content: ptr(req.System)})
 	}
 	for _, m := range req.Messages {
-		var text []string
 		if m.Role == RoleAssistant {
-			am := oaMessage{Role: "assistant"}
-			for _, b := range m.Blocks {
-				switch b.Type {
-				case BlockText:
-					text = append(text, b.Text)
-				case BlockToolUse:
-					tc := oaToolCall{ID: b.ToolUseID, Type: "function"}
-					tc.Function.Name = b.ToolName
-					tc.Function.Arguments = string(b.Input)
-					am.ToolCalls = append(am.ToolCalls, tc)
-				}
-				// Opaque blocks (Claude's thinking) are not sent here.
-			}
-			if len(text) > 0 || len(am.ToolCalls) == 0 {
-				am.Content = ptr(strings.Join(text, "\n"))
-			}
-			out = append(out, am)
-			continue
+			out = append(out, toOpenAIAssistant(m))
+		} else {
+			out = append(out, toOpenAIUser(m)...)
 		}
-		for _, b := range m.Blocks {
-			switch b.Type {
-			case BlockToolResult:
-				content := b.Text
-				if b.IsError {
-					content = "Error: " + content
-				}
-				out = append(out, oaMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: ptr(content)})
-			case BlockText:
-				text = append(text, b.Text)
+	}
+	return out
+}
+
+// toOpenAIAssistant turns an assistant message into one message with its
+// text and tool calls. Opaque blocks (Claude's thinking) are left out.
+func toOpenAIAssistant(m Message) oaMessage {
+	out := oaMessage{Role: "assistant"}
+	var text []string
+	for _, block := range m.Blocks {
+		switch block.Type {
+		case BlockText:
+			text = append(text, block.Text)
+		case BlockToolUse:
+			call := oaToolCall{ID: block.ToolUseID, Type: "function"}
+			call.Function.Name = block.ToolName
+			call.Function.Arguments = string(block.Input)
+			out.ToolCalls = append(out.ToolCalls, call)
+		}
+	}
+	// Content may be left out only when there are tool calls.
+	if len(text) > 0 || len(out.ToolCalls) == 0 {
+		out.Content = ptr(strings.Join(text, "\n"))
+	}
+	return out
+}
+
+// toOpenAIUser turns a user message into several messages. Chat
+// Completions puts each tool result in a "tool" message of its own, right
+// after the assistant message that made the call. Any text the user sent
+// comes after those, as one "user" message.
+func toOpenAIUser(m Message) []oaMessage {
+	var out []oaMessage
+	var text []string
+	for _, block := range m.Blocks {
+		switch block.Type {
+		case BlockToolResult:
+			content := block.Text
+			if block.IsError {
+				content = "Error: " + content
 			}
+			out = append(out, oaMessage{Role: "tool", ToolCallID: block.ToolUseID, Content: ptr(content)})
+		case BlockText:
+			text = append(text, block.Text)
 		}
-		if len(text) > 0 {
-			out = append(out, oaMessage{Role: "user", Content: ptr(strings.Join(text, "\n\n"))})
-		}
+	}
+	if len(text) > 0 {
+		out = append(out, oaMessage{Role: "user", Content: ptr(strings.Join(text, "\n\n"))})
 	}
 	return out
 }
 
 func toOpenAITools(defs []ToolDef) []oaTool {
 	var out []oaTool
-	for _, d := range defs {
-		t := oaTool{Type: "function"}
-		t.Function.Name = d.Name
-		t.Function.Description = d.Description
-		t.Function.Parameters = map[string]any{"type": "object", "properties": d.Properties}
-		if len(d.Required) > 0 {
-			t.Function.Parameters["required"] = d.Required
+	for _, def := range defs {
+		tool := oaTool{Type: "function"}
+		tool.Function.Name = def.Name
+		tool.Function.Description = def.Description
+		tool.Function.Parameters = map[string]any{"type": "object", "properties": def.Properties}
+		if len(def.Required) > 0 {
+			tool.Function.Parameters["required"] = def.Required
 		}
-		out = append(out, t)
+		out = append(out, tool)
 	}
 	return out
 }
 
 // --- response ----------------------------------------------------------------
 
-// readOpenAIStream reads server-sent events until [DONE], assembling text
-// and tool calls. Tool call arguments arrive in pieces keyed by index.
+// readOpenAIStream reads the streamed answer: server-sent events, each a
+// "data: {json}" line, ending with "data: [DONE]".
 func readOpenAIStream(body io.Reader, onText func(string)) (*Response, error) {
-	var text strings.Builder
-	calls := map[int]*oaToolCall{}
-	finish := ""
+	acc := &oaAccumulator{onText: onText, calls: map[int]*oaToolCall{}}
 
-	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024) // allow lines up to 16 MiB
+	for scanner.Scan() {
+		data, isData := strings.CutPrefix(scanner.Text(), "data:")
+		if !isData {
+			continue // blank lines, comments and other fields
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data = strings.TrimSpace(data)
 		if data == "[DONE]" {
 			break
 		}
+
 		var chunk oaChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return nil, fmt.Errorf("bad stream data: %v", err)
@@ -221,75 +246,107 @@ func readOpenAIStream(body io.Reader, onText func(string)) (*Response, error) {
 		if chunk.Error != nil {
 			return nil, fmt.Errorf("model server: %s", chunk.Error.Message)
 		}
-		for _, c := range chunk.Choices {
-			if c.Delta.Content != "" {
-				text.WriteString(c.Delta.Content)
-				onText(c.Delta.Content)
-			}
-			for _, d := range c.Delta.ToolCalls {
-				tc := calls[d.Index]
-				if tc == nil {
-					tc = &oaToolCall{}
-					calls[d.Index] = tc
-				}
-				if d.ID != "" {
-					tc.ID = d.ID
-				}
-				if d.Function.Name != "" {
-					tc.Function.Name = d.Function.Name
-				}
-				tc.Function.Arguments += d.Function.Arguments
-			}
-			if c.FinishReason != "" {
-				finish = c.FinishReason
-			}
-		}
+		acc.add(chunk)
 	}
-	if err := sc.Err(); err != nil {
+	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
+	return acc.response(), nil
+}
 
-	r := &Response{Message: Message{Role: RoleAssistant}}
-	if text.Len() > 0 {
-		r.Message.Blocks = append(r.Message.Blocks, Block{Type: BlockText, Text: text.String()})
+// oaAccumulator collects the pieces of a streamed answer.
+type oaAccumulator struct {
+	onText       func(string)
+	text         strings.Builder
+	calls        map[int]*oaToolCall // by index: a call's pieces share it
+	finishReason string
+}
+
+func (a *oaAccumulator) add(chunk oaChunk) {
+	for _, choice := range chunk.Choices {
+		if choice.Delta.Content != "" {
+			a.text.WriteString(choice.Delta.Content)
+			a.onText(choice.Delta.Content)
+		}
+		for _, piece := range choice.Delta.ToolCalls {
+			a.addToolCallPiece(piece)
+		}
+		if choice.FinishReason != "" {
+			a.finishReason = choice.FinishReason
+		}
 	}
-	indexes := make([]int, 0, len(calls))
-	for i := range calls {
-		indexes = append(indexes, i)
+}
+
+// addToolCallPiece adds to a tool call. The first piece of a call has its
+// id and name; the arguments arrive as pieces of a JSON string.
+func (a *oaAccumulator) addToolCallPiece(piece oaToolCall) {
+	call := a.calls[piece.Index]
+	if call == nil {
+		call = &oaToolCall{}
+		a.calls[piece.Index] = call
+	}
+	if piece.ID != "" {
+		call.ID = piece.ID
+	}
+	if piece.Function.Name != "" {
+		call.Function.Name = piece.Function.Name
+	}
+	call.Function.Arguments += piece.Function.Arguments
+}
+
+// response builds the finished answer.
+func (a *oaAccumulator) response() *Response {
+	r := &Response{Message: Message{Role: RoleAssistant}}
+	if a.text.Len() > 0 {
+		r.Message.Blocks = append(r.Message.Blocks, Block{Type: BlockText, Text: a.text.String()})
+	}
+
+	indexes := make([]int, 0, len(a.calls))
+	for index := range a.calls {
+		indexes = append(indexes, index)
 	}
 	sort.Ints(indexes)
-	for _, i := range indexes {
-		tc := calls[i]
-		id := tc.ID
-		if id == "" {
-			id = fmt.Sprintf("call_%d", i) // some servers omit ids
-		}
-		args := tc.Function.Arguments
-		if strings.TrimSpace(args) == "" {
-			args = "{}"
-		}
-		if !json.Valid([]byte(args)) {
-			// Keep the conversation valid JSON for every provider; the
-			// session's input check reports the problem to the model.
-			wrapped, _ := json.Marshal(map[string]string{"unparseable_arguments": args})
-			args = string(wrapped)
-		}
-		r.Message.Blocks = append(r.Message.Blocks, Block{
-			Type: BlockToolUse, ToolUseID: id, ToolName: tc.Function.Name, Input: json.RawMessage(args),
-		})
+	for _, index := range indexes {
+		r.Message.Blocks = append(r.Message.Blocks, toolUseBlock(index, a.calls[index]))
 	}
 
 	switch {
-	case finish == "length":
+	case a.finishReason == "length":
 		r.StopReason = StopMaxTokens
-	case finish == "content_filter":
-		r.StopReason, r.Detail = StopRefusal, "content_filter"
-	case len(calls) > 0: // "tool_calls", and servers that report "stop" with calls
+	case a.finishReason == "content_filter":
+		r.StopReason = StopRefusal
+		r.Detail = "content_filter"
+	case len(a.calls) > 0:
+		// Usually "tool_calls", but some servers say "stop" even then.
 		r.StopReason = StopToolUse
 	default:
 		r.StopReason = StopEnd
 	}
-	return r, nil
+	return r
 }
 
-func ptr(s string) *string { return &s }
+// toolUseBlock turns a finished tool call into a block. Some local models
+// produce arguments that are not valid JSON; they are wrapped so the
+// conversation stays valid for every provider, and the session's input
+// check tells the model what went wrong.
+func toolUseBlock(index int, call *oaToolCall) Block {
+	id := call.ID
+	if id == "" {
+		id = fmt.Sprintf("call_%d", index) // some servers leave ids out
+	}
+
+	args := call.Function.Arguments
+	if strings.TrimSpace(args) == "" {
+		args = "{}"
+	}
+	if !json.Valid([]byte(args)) {
+		wrapped, _ := json.Marshal(map[string]string{"unparseable_arguments": args})
+		args = string(wrapped)
+	}
+
+	return Block{Type: BlockToolUse, ToolUseID: id, ToolName: call.Function.Name, Input: json.RawMessage(args)}
+}
+
+func ptr(s string) *string {
+	return &s
+}

@@ -68,44 +68,21 @@ var DefaultModel = llm.ModelConfig{
 	Effort:   "high",
 }
 
-// Load reads path (if it exists) over the defaults. Relative paths in the
-// file are taken relative to the file's directory.
+// Load builds the configuration, in this order:
+//
+//  1. the built-in defaults;
+//  2. the file at path, if path is not "" (relative paths in it are taken
+//     relative to the file's folder);
+//  3. the AGENT_* environment variables.
+//
+// It then checks the result.
 func Load(path string) (*Config, error) {
-	c := &Config{
-		Listen:       "127.0.0.1:7700",
-		TokenEnv:     "AGENT_TOKEN",
-		MaxSteps:     50,
-		MaxEvents:    10000,
-		MemoryDir:    "data/memory",
-		SessionsDir:  "data/sessions",
-		MaxReadBytes: 256 * 1024,
-	}
-	c.Tools.Dir = "tools"
-
-	base := "."
+	c := defaults()
 	if path != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
+		if err := c.readFile(path); err != nil {
 			return nil, err
 		}
-		dec := yaml.NewDecoder(bytes.NewReader(raw))
-		dec.KnownFields(true) // a misspelled or outdated key is an error, not ignored
-		if err := dec.Decode(c); err != nil && err != io.EOF {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		base = filepath.Dir(path)
-	}
-	rel := func(p string) string {
-		if p == "" || filepath.IsAbs(p) {
-			return p
-		}
-		return filepath.Join(base, p)
-	}
-	c.MemoryDir = rel(c.MemoryDir)
-	c.SessionsDir = rel(c.SessionsDir)
-	c.Tools.Dir = rel(c.Tools.Dir)
-	for i := range c.Files {
-		c.Files[i].Path = rel(c.Files[i].Path)
+		c.makePathsRelativeTo(filepath.Dir(path))
 	}
 
 	if len(c.Models) == 0 {
@@ -118,9 +95,57 @@ func Load(path string) (*Config, error) {
 	if err := c.applyEnv(os.LookupEnv); err != nil {
 		return nil, err
 	}
-
 	c.Token = os.Getenv(c.TokenEnv)
-	return c, c.validate()
+
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func defaults() *Config {
+	c := &Config{
+		Listen:       "127.0.0.1:7700",
+		TokenEnv:     "AGENT_TOKEN",
+		MaxSteps:     50,
+		MaxEvents:    10000,
+		MemoryDir:    "data/memory",
+		SessionsDir:  "data/sessions",
+		MaxReadBytes: 256 * 1024,
+	}
+	c.Tools.Dir = "tools"
+	return c
+}
+
+// readFile reads a YAML config file over c. A key c does not know is an
+// error, so a misspelled or outdated setting is not silently ignored.
+func (c *Config) readFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(c); err != nil && err != io.EOF { // EOF: an empty file
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+// makePathsRelativeTo joins base to every relative path in c.
+func (c *Config) makePathsRelativeTo(base string) {
+	join := func(path string) string {
+		if path == "" || filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(base, path)
+	}
+	c.MemoryDir = join(c.MemoryDir)
+	c.SessionsDir = join(c.SessionsDir)
+	c.Tools.Dir = join(c.Tools.Dir)
+	for i := range c.Files {
+		c.Files[i].Path = join(c.Files[i].Path)
+	}
 }
 
 // Environment variables that override settings from the file. Paths given
@@ -137,48 +162,31 @@ const (
 	EnvToolsEnabled = "AGENT_TOOLS_ENABLED" // comma-separated; set but empty enables none
 )
 
-// applyEnv overrides settings with the AGENT_* variables that are set. The
-// file allowlist is deliberately not overridable: it is a list of paths with
-// permissions, and belongs in a reviewed file.
+// applyEnv overrides settings with the AGENT_* variables that are set.
+// lookup is os.LookupEnv, or a fake in tests.
+//
+// The file allowlist and the model list cannot be set this way: they say
+// what the agent can reach, and belong in a reviewed file.
 func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
-	str := func(name string, dst *string) {
-		if v, ok := lookup(name); ok && v != "" {
-			*dst = v
-		}
-	}
-	num := func(name string, dst *int64) error {
-		v, ok := lookup(name)
-		if !ok || v == "" {
-			return nil
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil {
-			return fmt.Errorf("%s must be a whole number, not %q", name, v)
-		}
-		*dst = n
-		return nil
-	}
+	setString(lookup, EnvListen, &c.Listen)
+	setString(lookup, EnvModel, &c.DefaultModel)
+	setString(lookup, EnvSystemPrompt, &c.SystemPrompt)
+	setString(lookup, EnvMemoryDir, &c.MemoryDir)
+	setString(lookup, EnvSessionsDir, &c.SessionsDir)
+	setString(lookup, EnvToolsDir, &c.Tools.Dir)
 
-	str(EnvListen, &c.Listen)
-	str(EnvModel, &c.DefaultModel)
-	str(EnvSystemPrompt, &c.SystemPrompt)
-	str(EnvMemoryDir, &c.MemoryDir)
-	str(EnvSessionsDir, &c.SessionsDir)
-	str(EnvToolsDir, &c.Tools.Dir)
-	steps := int64(c.MaxSteps)
-	if err := num(EnvMaxSteps, &steps); err != nil {
+	if err := setInt(lookup, EnvMaxSteps, &c.MaxSteps); err != nil {
 		return err
 	}
-	c.MaxSteps = int(steps)
-	events := int64(c.MaxEvents)
-	if err := num(EnvMaxEvents, &events); err != nil {
+	if err := setInt(lookup, EnvMaxEvents, &c.MaxEvents); err != nil {
 		return err
 	}
-	c.MaxEvents = int(events)
 
-	if v, ok := lookup(EnvToolsEnabled); ok {
+	// Set but empty means "enable none", so it can turn off packages the
+	// file enables.
+	if value, ok := lookup(EnvToolsEnabled); ok {
 		c.Tools.Enabled = nil
-		for _, name := range strings.Split(v, ",") {
+		for _, name := range strings.Split(value, ",") {
 			if name = strings.TrimSpace(name); name != "" {
 				c.Tools.Enabled = append(c.Tools.Enabled, name)
 			}
@@ -187,6 +195,28 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
 	return nil
 }
 
+// setString sets *dst from a variable that is set and not empty.
+func setString(lookup func(string) (string, bool), name string, dst *string) {
+	if value, ok := lookup(name); ok && value != "" {
+		*dst = value
+	}
+}
+
+// setInt sets *dst from a variable that is set and not empty.
+func setInt(lookup func(string) (string, bool), name string, dst *int) error {
+	value, ok := lookup(name)
+	if !ok || value == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return fmt.Errorf("%s must be a whole number, not %q", name, value)
+	}
+	*dst = n
+	return nil
+}
+
+// validate reports settings that cannot work, or are unsafe.
 func (c *Config) validate() error {
 	if c.MaxSteps <= 0 {
 		return fmt.Errorf("max_steps must be positive")
@@ -196,19 +226,21 @@ func (c *Config) validate() error {
 	}
 	names := map[string]bool{}
 	for i := range c.Models {
-		if err := c.Models[i].Validate(); err != nil {
+		model := &c.Models[i] // Validate fills in defaults, so not a copy
+		if err := model.Validate(); err != nil {
 			return err
 		}
-		if names[c.Models[i].Name] {
-			return fmt.Errorf("model %q is listed twice", c.Models[i].Name)
+		if names[model.Name] {
+			return fmt.Errorf("model %q is listed twice", model.Name)
 		}
-		names[c.Models[i].Name] = true
+		names[model.Name] = true
 	}
 	if !names[c.DefaultModel] {
 		return fmt.Errorf("default model %q is not one of the configured models", c.DefaultModel)
 	}
 	if c.Token == "" && !IsLoopback(c.Listen) {
-		return fmt.Errorf("listen address %s is reachable from other machines: set a client token in $%s", c.Listen, c.TokenEnv)
+		return fmt.Errorf("listen address %s is reachable from other machines: set a client token in $%s",
+			c.Listen, c.TokenEnv)
 	}
 	return nil
 }

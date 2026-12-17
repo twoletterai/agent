@@ -25,103 +25,163 @@ type Server struct {
 	Tools   []ServerTool
 }
 
-// Serve answers MCP requests on r and w until r ends or ctx is done. Tool
-// calls run concurrently and are cancelled when the client sends
-// notifications/cancelled.
+// Serve answers MCP requests read from r, writing replies to w, until r
+// ends or ctx is done. Tool calls run at the same time as each other, and
+// a call stops when the client sends notifications/cancelled for it.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 
-	var wmu sync.Mutex
-	write := func(msg rpcMessage) {
-		msg.JSONRPC = "2.0"
-		b, _ := json.Marshal(msg)
-		wmu.Lock()
-		w.Write(append(b, '\n'))
-		wmu.Unlock()
+	conn := &serverConn{
+		server:  s,
+		ctx:     ctx,
+		w:       w,
+		tools:   map[string]ServerTool{},
+		running: map[string]context.CancelFunc{},
 	}
-
-	var mu sync.Mutex
-	running := map[string]context.CancelFunc{}
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	tools := map[string]ServerTool{}
-	for _, t := range s.Tools {
-		tools[t.Tool.Name] = t
+	for _, tool := range s.Tools {
+		conn.tools[tool.Tool.Name] = tool
 	}
+	defer conn.calls.Wait()
 
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for sc.Scan() {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024) // allow lines up to 16 MiB
+	for scanner.Scan() {
 		var msg rpcMessage
-		if err := json.Unmarshal(sc.Bytes(), &msg); err != nil {
-			continue
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue // not JSON: nothing sensible to reply to
 		}
-		switch msg.Method {
-		case "initialize":
-			res, _ := json.Marshal(initializeResult{
-				ProtocolVersion: ProtocolVersion,
-				Capabilities:    map[string]any{"tools": map[string]any{}},
-				ServerInfo:      implementation{Name: s.Name, Version: s.Version},
-			})
-			write(rpcMessage{ID: msg.ID, Result: res})
-		case "ping":
-			write(rpcMessage{ID: msg.ID, Result: json.RawMessage("{}")})
-		case "tools/list":
-			list := make([]Tool, 0, len(s.Tools))
-			for _, t := range s.Tools {
-				list = append(list, t.Tool)
-			}
-			res, _ := json.Marshal(listToolsResult{Tools: list})
-			write(rpcMessage{ID: msg.ID, Result: res})
-		case "tools/call":
-			var p callParams
-			if err := json.Unmarshal(msg.Params, &p); err != nil {
-				write(rpcMessage{ID: msg.ID, Error: &RPCError{Code: codeInvalidParams, Message: err.Error()}})
-				continue
-			}
-			t, ok := tools[p.Name]
-			if !ok {
-				write(rpcMessage{ID: msg.ID, Error: &RPCError{Code: codeInvalidParams, Message: "unknown tool: " + p.Name}})
-				continue
-			}
-			callCtx, cancel := context.WithCancel(ctx)
-			id := string(msg.ID)
-			mu.Lock()
-			running[id] = cancel
-			mu.Unlock()
-			wg.Add(1)
-			go func(id json.RawMessage) {
-				defer wg.Done()
-				defer func() {
-					mu.Lock()
-					delete(running, string(id))
-					mu.Unlock()
-					cancel()
-				}()
-				text, err := t.Handler(callCtx, p.Arguments)
-				res := CallResult{Content: []Content{{Type: "text", Text: text}}}
-				if err != nil {
-					res = CallResult{Content: []Content{{Type: "text", Text: err.Error()}}, IsError: true}
-				}
-				b, _ := json.Marshal(res)
-				write(rpcMessage{ID: id, Result: b})
-			}(msg.ID)
-		case "notifications/cancelled":
-			var p cancelledParams
-			if json.Unmarshal(msg.Params, &p) == nil {
-				mu.Lock()
-				if cancel := running[string(p.RequestID)]; cancel != nil {
-					cancel()
-				}
-				mu.Unlock()
-			}
-		default:
-			if msg.ID != nil && msg.Method != "" {
-				write(rpcMessage{ID: msg.ID, Error: &RPCError{Code: codeMethodNotFound, Message: "method not found: " + msg.Method}})
-			}
+		conn.handle(msg)
+	}
+	return scanner.Err()
+}
+
+// serverConn is one client connection to a Server.
+type serverConn struct {
+	server *Server
+	ctx    context.Context // cancelled when Serve returns
+	tools  map[string]ServerTool
+
+	writeMu sync.Mutex // one reply at a time on w
+	w       io.Writer
+
+	calls     sync.WaitGroup                // running tool calls
+	runningMu sync.Mutex                    // guards running
+	running   map[string]context.CancelFunc // by request id
+}
+
+// handle answers one message from the client.
+func (c *serverConn) handle(msg rpcMessage) {
+	switch msg.Method {
+	case "initialize":
+		c.reply(msg.ID, initializeResult{
+			ProtocolVersion: ProtocolVersion,
+			Capabilities:    map[string]any{"tools": map[string]any{}},
+			ServerInfo:      implementation{Name: c.server.Name, Version: c.server.Version},
+		})
+
+	case "ping":
+		c.reply(msg.ID, struct{}{})
+
+	case "tools/list":
+		list := make([]Tool, 0, len(c.server.Tools))
+		for _, tool := range c.server.Tools {
+			list = append(list, tool.Tool)
+		}
+		c.reply(msg.ID, listToolsResult{Tools: list})
+
+	case "tools/call":
+		c.startCall(msg)
+
+	case "notifications/cancelled":
+		var params cancelledParams
+		if json.Unmarshal(msg.Params, &params) == nil {
+			c.cancelCall(string(params.RequestID))
+		}
+
+	default:
+		// A request (it has an id) for a method we do not know gets an
+		// error. Unknown notifications are ignored, as the protocol says.
+		if msg.ID != nil && msg.Method != "" {
+			c.replyError(msg.ID, codeMethodNotFound, "method not found: "+msg.Method)
 		}
 	}
-	return sc.Err()
+}
+
+// startCall runs a tools/call request in its own goroutine and replies
+// when it finishes.
+func (c *serverConn) startCall(msg rpcMessage) {
+	var params callParams
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		c.replyError(msg.ID, codeInvalidParams, err.Error())
+		return
+	}
+	tool, ok := c.tools[params.Name]
+	if !ok {
+		c.replyError(msg.ID, codeInvalidParams, "unknown tool: "+params.Name)
+		return
+	}
+
+	id := string(msg.ID)
+	ctx, cancel := context.WithCancel(c.ctx)
+	c.runningMu.Lock()
+	c.running[id] = cancel
+	c.runningMu.Unlock()
+
+	c.calls.Add(1)
+	go func() {
+		defer c.calls.Done()
+		defer c.forgetCall(id)
+
+		text, err := tool.Handler(ctx, params.Arguments)
+		result := CallResult{Content: []Content{{Type: "text", Text: text}}}
+		if err != nil {
+			result = CallResult{Content: []Content{{Type: "text", Text: err.Error()}}, IsError: true}
+		}
+		c.reply(msg.ID, result)
+	}()
+}
+
+// cancelCall stops a running call, if there is one with this id.
+func (c *serverConn) cancelCall(id string) {
+	c.runningMu.Lock()
+	defer c.runningMu.Unlock()
+	if cancel := c.running[id]; cancel != nil {
+		cancel()
+	}
+}
+
+// forgetCall removes a finished call.
+func (c *serverConn) forgetCall(id string) {
+	c.runningMu.Lock()
+	defer c.runningMu.Unlock()
+	if cancel := c.running[id]; cancel != nil {
+		cancel() // releases the context's resources
+		delete(c.running, id)
+	}
+}
+
+func (c *serverConn) reply(id json.RawMessage, result any) {
+	data, err := json.Marshal(result)
+	if err != nil {
+		c.replyError(id, codeInternal, err.Error())
+		return
+	}
+	c.write(rpcMessage{ID: id, Result: data})
+}
+
+func (c *serverConn) replyError(id json.RawMessage, code int, message string) {
+	c.write(rpcMessage{ID: id, Error: &RPCError{Code: code, Message: message}})
+}
+
+// write sends one message as one line.
+func (c *serverConn) write(msg rpcMessage) {
+	msg.JSONRPC = "2.0"
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.w.Write(append(data, '\n'))
 }

@@ -7,11 +7,16 @@
 // languages can use any MCP server library that speaks the stdio transport.
 package mcp
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // ProtocolVersion is the MCP revision this package speaks.
 const ProtocolVersion = "2025-06-18"
 
+// rpcMessage is any JSON-RPC message: a request (Method and ID), a
+// notification (Method, no ID) or a reply (ID with Result or Error).
 type rpcMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -27,7 +32,9 @@ type RPCError struct {
 	Message string `json:"message"`
 }
 
-func (e *RPCError) Error() string { return e.Message }
+func (e *RPCError) Error() string {
+	return e.Message
+}
 
 const (
 	codeMethodNotFound = -32601
@@ -55,20 +62,18 @@ type CallResult struct {
 	IsError bool      `json:"isError,omitempty"`
 }
 
-// Text joins the text items of a result.
+// Text joins the text items of a result, one per line. Other kinds of
+// content (images, ...) are named but left out.
 func (r CallResult) Text() string {
-	out := ""
-	for i, c := range r.Content {
-		if i > 0 {
-			out += "\n"
-		}
-		if c.Type == "text" {
-			out += c.Text
+	parts := make([]string, len(r.Content))
+	for i, item := range r.Content {
+		if item.Type == "text" {
+			parts[i] = item.Text
 		} else {
-			out += "[" + c.Type + " content omitted]"
+			parts[i] = "[" + item.Type + " content omitted]"
 		}
 	}
-	return out
+	return strings.Join(parts, "\n")
 }
 
 type initializeParams struct {

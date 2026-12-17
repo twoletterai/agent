@@ -17,6 +17,7 @@ package toolpkg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -73,157 +74,211 @@ var validName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 // Package is a loaded tool package.
 type Package struct {
 	Manifest
-	Dir              string
-	InstructionsText string
+	Dir              string // absolute
+	InstructionsText string // the instructions file's content, or ""
 
 	log *slog.Logger
 
-	mu     sync.Mutex
-	client *mcp.Client
-	tools  []mcp.Tool
+	mu     sync.Mutex  // guards client
+	client *mcp.Client // the running process; nil until started
 }
 
-// Load reads one tool package directory.
+// Load reads one tool package folder.
 func Load(dir string) (*Package, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, ManifestFile))
-	if err != nil {
-		return nil, err
-	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
+	raw, err := os.ReadFile(filepath.Join(abs, ManifestFile))
+	if err != nil {
+		return nil, err
+	}
+
 	p := &Package{Dir: abs}
 	if err := yaml.Unmarshal(raw, &p.Manifest); err != nil {
 		return nil, fmt.Errorf("%s: %w", ManifestFile, err)
 	}
-	if !validName.MatchString(p.Name) {
-		return nil, fmt.Errorf("%s: name %q must be lowercase letters, digits, - or _", dir, p.Name)
+	if err := p.Manifest.check(dir); err != nil {
+		return nil, err
 	}
-	switch p.Kind {
-	case KindInstructions:
-	case KindMCP:
-		if p.Run.Command == "" {
-			return nil, fmt.Errorf("tool package %s: kind mcp needs run.command", p.Name)
-		}
-	default:
-		return nil, fmt.Errorf("tool package %s: kind must be %q or %q", p.Name, KindInstructions, KindMCP)
-	}
-	instr := p.Instructions
-	if instr == "" {
-		if _, err := os.Stat(filepath.Join(dir, "INSTRUCTIONS.md")); err == nil {
-			instr = "INSTRUCTIONS.md"
-		}
-	}
-	if instr != "" {
-		b, err := os.ReadFile(filepath.Join(dir, filepath.Clean("/"+instr)))
-		if err != nil {
-			return nil, fmt.Errorf("tool package %s: %w", p.Name, err)
-		}
-		p.InstructionsText = string(b)
+	if p.InstructionsText, err = p.readInstructions(); err != nil {
+		return nil, fmt.Errorf("tool package %s: %w", p.Name, err)
 	}
 	return p, nil
 }
 
-// LoadAll reads every tool package under dir and returns those named in enabled.
-// An enabled package that is missing or invalid is an error.
-func LoadAll(dir string, enabled []string) ([]*Package, error) {
-	want := map[string]bool{}
-	for _, n := range enabled {
-		want[n] = true
+// check reports a manifest that cannot work.
+func (m *Manifest) check(dir string) error {
+	if !validName.MatchString(m.Name) {
+		return fmt.Errorf("%s: name %q must be lowercase letters, digits, - or _", dir, m.Name)
 	}
-	var out []*Package
+	switch m.Kind {
+	case KindInstructions:
+		return nil
+	case KindMCP:
+		if m.Run.Command == "" {
+			return fmt.Errorf("tool package %s: kind mcp needs run.command", m.Name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("tool package %s: kind must be %q or %q", m.Name, KindInstructions, KindMCP)
+	}
+}
+
+// readInstructions returns the package's instructions: the file the
+// manifest names, else INSTRUCTIONS.md if there is one, else "".
+func (p *Package) readInstructions() (string, error) {
+	name := p.Instructions
+	if name == "" {
+		if _, err := os.Stat(filepath.Join(p.Dir, "INSTRUCTIONS.md")); err != nil {
+			return "", nil
+		}
+		name = "INSTRUCTIONS.md"
+	}
+	// Cleaning "/"+name keeps the path inside the package folder, even if
+	// the manifest says "../../etc/passwd".
+	data, err := os.ReadFile(filepath.Join(p.Dir, filepath.Clean("/"+name)))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// LoadAll reads the tool packages under dir that enabled names. A
+// package named in enabled that is missing or invalid is an error; other
+// folders are skipped.
+func LoadAll(dir string, enabled []string) ([]*Package, error) {
+	wanted := map[string]bool{}
+	for _, name := range enabled {
+		wanted[name] = true
+	}
+
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
+
+	var loaded []*Package
+	for _, entry := range entries {
+		if !entry.IsDir() {
 			continue
 		}
-		p, err := Load(filepath.Join(dir, e.Name()))
+		p, err := Load(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			if want[e.Name()] {
+			if wanted[entry.Name()] {
 				return nil, err
 			}
 			continue
 		}
-		if want[p.Name] {
-			out = append(out, p)
-			delete(want, p.Name)
+		if wanted[p.Name] {
+			loaded = append(loaded, p)
+			delete(wanted, p.Name)
 		}
 	}
-	for n := range want {
-		return nil, fmt.Errorf("tool package %q is enabled but was not found in %s", n, dir)
+
+	for name := range wanted {
+		return nil, fmt.Errorf("tool package %q is enabled but was not found in %s", name, dir)
 	}
-	return out, nil
+	return loaded, nil
 }
 
+// expand replaces ${dir}, ${os} and ${arch} in a manifest value.
 func (p *Package) expand(s string) string {
-	return strings.NewReplacer("${dir}", p.Dir, "${os}", runtime.GOOS, "${arch}", runtime.GOARCH).Replace(s)
+	return strings.NewReplacer(
+		"${dir}", p.Dir,
+		"${os}", runtime.GOOS,
+		"${arch}", runtime.GOARCH,
+	).Replace(s)
 }
 
-func (p *Package) command(ctx context.Context) (*exec.Cmd, error) {
-	name := p.expand(p.Run.Command)
-	if strings.HasPrefix(name, "./") {
-		name = filepath.Join(p.Dir, name)
+// command builds the command that starts the package's process.
+func (p *Package) command() (*exec.Cmd, error) {
+	program := p.expand(p.Run.Command)
+	if strings.HasPrefix(program, "./") {
+		program = filepath.Join(p.Dir, program)
 	}
 	args := make([]string, len(p.Run.Args))
-	for i, a := range p.Run.Args {
-		args[i] = p.expand(a)
+	for i, arg := range p.Run.Args {
+		args[i] = p.expand(arg)
 	}
-	// Not CommandContext: the process outlives any single request and is
-	// stopped by Close.
-	cmd := exec.Command(name, args...)
-	cmd.Dir = p.Dir
-	cmd.Stderr = &logWriter{log: p.log, pkg: p.Name}
+	env, err := p.environment()
+	if err != nil {
+		return nil, err
+	}
 
-	// A small, explicit environment: packages get only what they declare.
-	env := []string{}
-	for _, k := range []string{"PATH", "HOME", "LANG", "TMPDIR", "USER"} {
-		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
-		}
-	}
-	for k, v := range p.Env {
-		env = append(env, k+"="+p.expand(v))
-	}
-	for _, k := range p.Secrets {
-		v, ok := os.LookupEnv(k)
-		if !ok {
-			return nil, fmt.Errorf("tool package %s needs the environment variable %s, which is not set", p.Name, k)
-		}
-		env = append(env, k+"="+v)
-	}
+	// Not exec.CommandContext: the process outlives any one request, and
+	// Close stops it.
+	cmd := exec.Command(program, args...)
+	cmd.Dir = p.Dir
 	cmd.Env = env
+	cmd.Stderr = &logWriter{log: p.log, pkg: p.Name}
 	return cmd, nil
 }
 
-// connect starts the package process if it is not running.
+// environment is the package process's environment. It is kept small: a
+// few basics from the agent's own environment, then only what the
+// manifest declares.
+func (p *Package) environment() ([]string, error) {
+	var env []string
+	for _, name := range []string{"PATH", "HOME", "LANG", "TMPDIR", "USER"} {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
+	for name, value := range p.Env {
+		env = append(env, name+"="+p.expand(value))
+	}
+	for _, name := range p.Secrets {
+		value, ok := os.LookupEnv(name)
+		if !ok {
+			return nil, fmt.Errorf("tool package %s needs the environment variable %s, which is not set",
+				p.Name, name)
+		}
+		env = append(env, name+"="+value)
+	}
+	return env, nil
+}
+
+// connect returns a connection to the package's process, starting the
+// process if it is not running (or has died).
 func (p *Package) connect(ctx context.Context) (*mcp.Client, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.client != nil {
-		select {
-		case <-p.client.Done():
-			p.log.Warn("tool package process ended; restarting", "package", p.Name)
-			p.client = nil
-		default:
-			return p.client, nil
-		}
+
+	if p.client != nil && !hasEnded(p.client) {
+		return p.client, nil
 	}
-	cmd, err := p.command(ctx)
+	if p.client != nil {
+		p.log.Warn("tool package process ended; restarting", "package", p.Name)
+		p.client = nil
+	}
+
+	cmd, err := p.command()
 	if err != nil {
 		return nil, err
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	c, err := mcp.StartProcess(startCtx, cmd)
+	client, err := mcp.StartProcess(startCtx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("start tool package %s: %w", p.Name, err)
 	}
-	p.client = c
-	return c, nil
+	p.client = client
+	return client, nil
+}
+
+// hasEnded reports whether a connection has ended. nil counts as not
+// ended, as there is nothing to restart.
+func hasEnded(client *mcp.Client) bool {
+	if client == nil {
+		return false
+	}
+	select {
+	case <-client.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // Close stops the package process.
@@ -236,84 +291,98 @@ func (p *Package) Close() {
 	}
 }
 
-// Start connects an mcp package and returns its tools wrapped for the
-// registry. Instruction-only packages return no tools.
+// Start starts an mcp package's process and returns its tools, ready for
+// the registry. An instructions package has no tools.
 func (p *Package) Start(ctx context.Context, log *slog.Logger) ([]tools.Tool, error) {
 	p.log = log
 	if p.Kind != KindMCP {
 		return nil, nil
 	}
-	c, err := p.connect(ctx)
+
+	client, err := p.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	list, err := c.ListTools(ctx)
+	list, err := client.ListTools(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("tool package %s: list tools: %w", p.Name, err)
 	}
-	p.tools = list
+
 	out := make([]tools.Tool, 0, len(list))
-	for _, t := range list {
-		var s tools.Schema
-		if err := json.Unmarshal(t.InputSchema, &s); err != nil {
-			return nil, fmt.Errorf("tool package %s: tool %s: bad input schema: %w", p.Name, t.Name, err)
+	for _, tool := range list {
+		var schema tools.Schema
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			return nil, fmt.Errorf("tool package %s: tool %s: bad input schema: %w", p.Name, tool.Name, err)
 		}
-		if s.Properties == nil {
-			s.Properties = map[string]any{}
+		if schema.Properties == nil {
+			schema.Properties = map[string]any{}
 		}
-		out = append(out, &remoteTool{pkg: p, tool: t, schema: s})
+		out = append(out, &remoteTool{pkg: p, tool: tool, schema: schema})
 	}
 	return out, nil
 }
 
-// remoteTool is a tool served by a package process.
+// remoteTool is a tool served by a package process. The model sees it as
+// <package>__<tool>.
 type remoteTool struct {
 	pkg    *Package
 	tool   mcp.Tool
 	schema tools.Schema
 }
 
-func (t *remoteTool) Name() string { return t.pkg.Name + "__" + t.tool.Name }
+func (t *remoteTool) Name() string {
+	return t.pkg.Name + "__" + t.tool.Name
+}
+
 func (t *remoteTool) Description() string {
 	return fmt.Sprintf("[%s] %s", t.pkg.Name, t.tool.Description)
 }
-func (t *remoteTool) Schema() tools.Schema { return t.schema }
 
-func (t *remoteTool) Call(ctx context.Context, in json.RawMessage) (string, error) {
-	for attempt := 0; ; attempt++ {
-		c, err := t.pkg.connect(ctx)
-		if err != nil {
-			return "", err
-		}
-		res, err := c.CallTool(ctx, t.tool.Name, in)
-		if err != nil {
-			// The process died mid-call: restart once and retry.
-			select {
-			case <-c.Done():
-				if attempt == 0 && ctx.Err() == nil {
-					continue
-				}
-			default:
-			}
-			return "", err
-		}
-		if res.IsError {
-			return "", fmt.Errorf("%s", res.Text())
-		}
-		return res.Text(), nil
-	}
+func (t *remoteTool) Schema() tools.Schema {
+	return t.schema
 }
 
+func (t *remoteTool) Call(ctx context.Context, input json.RawMessage) (string, error) {
+	client, result, err := t.callOnce(ctx, input)
+	if err != nil && hasEnded(client) && ctx.Err() == nil {
+		// The process died during the call. Try once more: connect
+		// starts a new process.
+		_, result, err = t.callOnce(ctx, input)
+	}
+	if err != nil {
+		return "", err
+	}
+	if result.IsError {
+		return "", errors.New(result.Text())
+	}
+	return result.Text(), nil
+}
+
+// callOnce connects and makes the call. It returns the connection it used,
+// or nil if it could not connect.
+func (t *remoteTool) callOnce(ctx context.Context, input json.RawMessage) (
+	*mcp.Client, mcp.CallResult, error) {
+
+	client, err := t.pkg.connect(ctx)
+	if err != nil {
+		return nil, mcp.CallResult{}, err
+	}
+	result, err := client.CallTool(ctx, t.tool.Name, input)
+	return client, result, err
+}
+
+// logWriter sends a package process's stderr to the agent's log, a line
+// at a time.
 type logWriter struct {
 	log *slog.Logger
 	pkg string
 }
 
-func (w *logWriter) Write(b []byte) (int, error) {
+func (w *logWriter) Write(data []byte) (int, error) {
 	if w.log != nil {
-		for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
 			w.log.Info(line, "package", w.pkg, "stream", "stderr")
 		}
 	}
-	return len(b), nil
+	return len(data), nil
 }

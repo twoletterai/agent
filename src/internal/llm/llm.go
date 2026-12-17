@@ -76,7 +76,8 @@ func (m *ModelConfig) Validate() error {
 			return fmt.Errorf("model %s: effort only applies to provider anthropic", m.Name)
 		}
 	default:
-		return fmt.Errorf("model %s: provider must be %q or %q, not %q", m.Name, ProviderAnthropic, ProviderOpenAI, m.Provider)
+		return fmt.Errorf("model %s: provider must be %q or %q, not %q",
+			m.Name, ProviderAnthropic, ProviderOpenAI, m.Provider)
 	}
 	if m.MaxTokens < 0 {
 		return fmt.Errorf("model %s: max_tokens must be positive", m.Name)

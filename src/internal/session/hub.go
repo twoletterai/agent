@@ -73,7 +73,8 @@ func (h *Hub) restore(id string) (*Session, error) {
 	s.repairHistory()
 
 	if model != savedModel {
-		s.emit(Event{Type: EvModel, Model: model, Text: "the session's model " + savedModel + " is no longer configured"})
+		note := "the session's model " + savedModel + " is no longer configured"
+		s.emit(Event{Type: EvModel, Model: model, Text: note})
 		s.reportSaveError(disk.setModel(model))
 	}
 

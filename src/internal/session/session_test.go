@@ -307,3 +307,10 @@ func TestModelChoice(t *testing.T) {
 		t.Fatalf("model %q after switch", s.Model())
 	}
 }
+
+func TestUnknownModeRejectedWhenIdle(t *testing.T) {
+	s := newTestSession(t, &fakeModel{})
+	if _, err := s.Submit(Input{Type: InputMessage, Text: "hi", Mode: "bogus"}); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+}

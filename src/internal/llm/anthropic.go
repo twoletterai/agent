@@ -49,22 +49,35 @@ func (p *anthropicProvider) Stream(ctx context.Context, req Request, onText func
 	stream := p.client.Beta.Messages.NewStreaming(ctx, p.params(req))
 	defer stream.Close()
 
+	// The SDK assembles the streamed events into the finished message.
+	// Text pieces are also passed on as they arrive.
 	msg := anthropic.BetaMessage{}
 	for stream.Next() {
-		ev := stream.Current()
-		if err := msg.Accumulate(ev); err != nil {
+		event := stream.Current()
+		if err := msg.Accumulate(event); err != nil {
 			return nil, err
 		}
-		if d, ok := ev.AsAny().(anthropic.BetaRawContentBlockDeltaEvent); ok {
-			if t, ok := d.Delta.AsAny().(anthropic.BetaTextDelta); ok {
-				onText(t.Text)
-			}
+		if text, ok := textDelta(event); ok {
+			onText(text)
 		}
 	}
 	if err := stream.Err(); err != nil {
 		return nil, describeAnthropicError(err)
 	}
 	return fromAnthropic(&msg), nil
+}
+
+// textDelta returns the text in a streamed event, if it carries some.
+func textDelta(event anthropic.BetaRawMessageStreamEventUnion) (string, bool) {
+	blockDelta, ok := event.AsAny().(anthropic.BetaRawContentBlockDeltaEvent)
+	if !ok {
+		return "", false
+	}
+	text, ok := blockDelta.Delta.AsAny().(anthropic.BetaTextDelta)
+	if !ok {
+		return "", false
+	}
+	return text.Text, true
 }
 
 // params builds the API request from the neutral one.
@@ -81,7 +94,9 @@ func (p *anthropicProvider) params(req Request) anthropic.BetaMessageNewParams {
 		params.System = []anthropic.BetaTextBlockParam{{Text: req.System}}
 	}
 	if p.cfg.Effort != "" {
-		params.OutputConfig = anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffort(p.cfg.Effort)}
+		params.OutputConfig = anthropic.BetaOutputConfigParam{
+			Effort: anthropic.BetaOutputConfigEffort(p.cfg.Effort),
+		}
 	}
 	if p.cfg.RefusalFallback == nil || *p.cfg.RefusalFallback {
 		// If the model declines on policy grounds, the API re-serves the
@@ -94,16 +109,16 @@ func (p *anthropicProvider) params(req Request) anthropic.BetaMessageNewParams {
 
 func toAnthropicTools(defs []ToolDef) []anthropic.BetaToolUnionParam {
 	var out []anthropic.BetaToolUnionParam
-	for _, d := range defs {
-		t := anthropic.BetaToolParam{
-			Name:        d.Name,
-			Description: anthropic.String(d.Description),
-			InputSchema: anthropic.BetaToolInputSchemaParam{Properties: d.Properties, Required: d.Required},
+	for _, def := range defs {
+		tool := anthropic.BetaToolParam{
+			Name:        def.Name,
+			Description: anthropic.String(def.Description),
+			InputSchema: anthropic.BetaToolInputSchemaParam{Properties: def.Properties, Required: def.Required},
 			// Large inputs (file contents) stream as they are generated. The
 			// session validates every input before running a tool.
 			EagerInputStreaming: anthropic.Bool(true),
 		}
-		out = append(out, anthropic.BetaToolUnionParam{OfTool: &t})
+		out = append(out, anthropic.BetaToolUnionParam{OfTool: &tool})
 	}
 	return out
 }
@@ -112,35 +127,20 @@ func toAnthropicMessages(msgs []Message) []anthropic.BetaMessageParam {
 	out := make([]anthropic.BetaMessageParam, 0, len(msgs))
 	for _, m := range msgs {
 		var blocks []anthropic.BetaContentBlockParamUnion
-		for _, b := range m.Blocks {
-			switch b.Type {
-			case BlockText:
-				blocks = append(blocks, anthropic.NewBetaTextBlock(b.Text))
-			case BlockToolUse:
-				blocks = append(blocks, anthropic.BetaContentBlockParamUnion{OfToolUse: &anthropic.BetaToolUseBlockParam{
-					ID: b.ToolUseID, Name: b.ToolName, Input: b.Input,
-				}})
-			case BlockToolResult:
-				blocks = append(blocks, anthropic.NewBetaToolResultBlock(b.ToolUseID, b.Text, b.IsError))
-			case BlockOpaque:
-				// Thinking blocks and anything else Claude returned that the
-				// session does not interpret go back exactly as received.
-				// Blocks from other providers are left out.
-				if b.Provider != ProviderAnthropic {
-					continue
-				}
-				var u anthropic.BetaContentBlockParamUnion
-				if err := json.Unmarshal(b.Raw, &u); err == nil {
-					blocks = append(blocks, u)
-				}
+		for _, block := range m.Blocks {
+			if converted, ok := toAnthropicBlock(block); ok {
+				blocks = append(blocks, converted)
 			}
 		}
 		if len(blocks) == 0 {
-			// e.g. a local model's reply that held only opaque data.
+			// The API rejects empty messages. This happens with, say, a
+			// local model's reply that held only data Claude cannot use.
 			blocks = append(blocks, anthropic.NewBetaTextBlock("(no content)"))
 		}
+
 		if m.Role == RoleAssistant {
-			out = append(out, anthropic.BetaMessageParam{OfAssistant: &anthropic.BetaAssistantMessageParam{Content: blocks}})
+			assistant := anthropic.BetaAssistantMessageParam{Content: blocks}
+			out = append(out, anthropic.BetaMessageParam{OfAssistant: &assistant})
 		} else {
 			out = append(out, anthropic.NewBetaUserMessage(blocks...))
 		}
@@ -148,21 +148,49 @@ func toAnthropicMessages(msgs []Message) []anthropic.BetaMessageParam {
 	return out
 }
 
+// toAnthropicBlock converts one block. ok is false for a block Claude
+// cannot take.
+func toAnthropicBlock(block Block) (converted anthropic.BetaContentBlockParamUnion, ok bool) {
+	switch block.Type {
+	case BlockText:
+		return anthropic.NewBetaTextBlock(block.Text), true
+
+	case BlockToolUse:
+		toolUse := anthropic.BetaToolUseBlockParam{ID: block.ToolUseID, Name: block.ToolName, Input: block.Input}
+		return anthropic.BetaContentBlockParamUnion{OfToolUse: &toolUse}, true
+
+	case BlockToolResult:
+		return anthropic.NewBetaToolResultBlock(block.ToolUseID, block.Text, block.IsError), true
+
+	case BlockOpaque:
+		// Thinking blocks, and anything else Claude returned that the
+		// session does not interpret, go back exactly as received.
+		// Opaque blocks from other providers are left out.
+		if block.Provider != ProviderAnthropic {
+			return converted, false
+		}
+		err := json.Unmarshal(block.Raw, &converted)
+		return converted, err == nil
+	}
+	return converted, false
+}
+
+// fromAnthropic converts Claude's finished message.
 func fromAnthropic(msg *anthropic.BetaMessage) *Response {
 	r := &Response{Message: Message{Role: RoleAssistant}}
-	for _, b := range msg.Content {
-		switch v := b.AsAny().(type) {
+	for _, content := range msg.Content {
+		var block Block
+		switch v := content.AsAny().(type) {
 		case anthropic.BetaTextBlock:
-			r.Message.Blocks = append(r.Message.Blocks, Block{Type: BlockText, Text: v.Text})
+			block = Block{Type: BlockText, Text: v.Text}
 		case anthropic.BetaToolUseBlock:
-			r.Message.Blocks = append(r.Message.Blocks, Block{
-				Type: BlockToolUse, ToolUseID: v.ID, ToolName: v.Name, Input: json.RawMessage(v.JSON.Input.Raw()),
-			})
+			input := json.RawMessage(v.JSON.Input.Raw())
+			block = Block{Type: BlockToolUse, ToolUseID: v.ID, ToolName: v.Name, Input: input}
 		default:
-			r.Message.Blocks = append(r.Message.Blocks, Block{
-				Type: BlockOpaque, Provider: ProviderAnthropic, Raw: json.RawMessage(b.RawJSON()),
-			})
+			// Kept as received, to be sent back to Claude later.
+			block = Block{Type: BlockOpaque, Provider: ProviderAnthropic, Raw: json.RawMessage(content.RawJSON())}
 		}
+		r.Message.Blocks = append(r.Message.Blocks, block)
 	}
 	switch msg.StopReason {
 	case anthropic.BetaStopReasonToolUse:
@@ -178,6 +206,7 @@ func fromAnthropic(msg *anthropic.BetaMessage) *Response {
 	return r
 }
 
+// describeAnthropicError adds a hint for the common API errors.
 func describeAnthropicError(err error) error {
 	var apiErr *anthropic.Error
 	if errors.As(err, &apiErr) {

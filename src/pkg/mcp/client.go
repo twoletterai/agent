@@ -18,23 +18,27 @@ var ErrClosed = errors.New("mcp: connection closed")
 
 // Client is a connection to one MCP server.
 type Client struct {
-	w   io.WriteCloser
-	wmu sync.Mutex
+	writeMu sync.Mutex // one message at a time on w
+	w       io.WriteCloser
 
-	mu      sync.Mutex
-	nextID  int64
-	pending map[string]chan rpcMessage
-	done    chan struct{}
-	err     error
+	mu      sync.Mutex                 // guards the fields below
+	nextID  int64                      // id of the last request sent
+	waiting map[string]chan rpcMessage // requests waiting for a reply, by id
+	err     error                      // why the connection ended; nil while open
+	done    chan struct{}              // closed when the connection ends
 
-	cmd *exec.Cmd
+	cmd *exec.Cmd // the server process, if StartProcess started one
 }
 
 // NewClient starts a client over an existing reader and writer. Call
 // Initialize before anything else.
 func NewClient(r io.Reader, w io.WriteCloser) *Client {
-	c := &Client{w: w, pending: map[string]chan rpcMessage{}, done: make(chan struct{})}
-	go c.readLoop(r)
+	c := &Client{
+		w:       w,
+		waiting: map[string]chan rpcMessage{},
+		done:    make(chan struct{}),
+	}
+	go c.readReplies(r)
 	return c
 }
 
@@ -55,8 +59,8 @@ func StartProcess(ctx context.Context, cmd *exec.Cmd) (*Client, error) {
 	c := NewClient(stdout, stdin)
 	c.cmd = cmd
 	go func() {
-		werr := cmd.Wait()
-		c.fail(fmt.Errorf("mcp: server exited: %v", werr))
+		err := cmd.Wait()
+		c.fail(fmt.Errorf("mcp: server exited: %v", err))
 	}()
 	if err := c.Initialize(ctx); err != nil {
 		c.Close()
@@ -66,17 +70,19 @@ func StartProcess(ctx context.Context, cmd *exec.Cmd) (*Client, error) {
 }
 
 // Done is closed when the connection ends.
-func (c *Client) Done() <-chan struct{} { return c.done }
+func (c *Client) Done() <-chan struct{} {
+	return c.done
+}
 
 // Initialize performs the MCP handshake.
 func (c *Client) Initialize(ctx context.Context) error {
-	var res initializeResult
-	err := c.call(ctx, "initialize", initializeParams{
+	params := initializeParams{
 		ProtocolVersion: ProtocolVersion,
 		Capabilities:    map[string]any{},
 		ClientInfo:      implementation{Name: "twoletterai-agent", Version: "0.1.0"},
-	}, &res)
-	if err != nil {
+	}
+	var result initializeResult
+	if err := c.call(ctx, "initialize", params, &result); err != nil {
 		return fmt.Errorf("mcp initialize: %w", err)
 	}
 	return c.notify("notifications/initialized", struct{}{})
@@ -91,24 +97,24 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
-		var res listToolsResult
-		if err := c.call(ctx, "tools/list", params, &res); err != nil {
+		var page listToolsResult
+		if err := c.call(ctx, "tools/list", params, &page); err != nil {
 			return nil, err
 		}
-		all = append(all, res.Tools...)
-		if res.NextCursor == "" {
+		all = append(all, page.Tools...)
+		if page.NextCursor == "" {
 			return all, nil
 		}
-		cursor = res.NextCursor
+		cursor = page.NextCursor
 	}
 }
 
 // CallTool runs a tool. If ctx ends first, the server is sent a cancellation
 // notice and ctx's error is returned.
 func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage) (CallResult, error) {
-	var res CallResult
-	err := c.call(ctx, "tools/call", callParams{Name: name, Arguments: args}, &res)
-	return res, err
+	var result CallResult
+	err := c.call(ctx, "tools/call", callParams{Name: name, Arguments: args}, &result)
+	return result, err
 }
 
 // Close ends the connection and, for a process, stops it.
@@ -125,48 +131,62 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// call sends a request and waits for its reply, which is decoded into
+// out. If ctx ends first, the server is told to cancel the request.
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
-	raw, err := json.Marshal(params)
+	rawParams, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	if c.err != nil {
-		err := c.err
-		c.mu.Unlock()
+	id, replyCh, err := c.newRequest()
+	if err != nil {
 		return err
 	}
-	c.nextID++
-	id := strconv.FormatInt(c.nextID, 10)
-	ch := make(chan rpcMessage, 1)
-	c.pending[id] = ch
-	c.mu.Unlock()
+	defer c.forgetRequest(id)
 
-	defer func() {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-	}()
-
-	if err := c.send(rpcMessage{JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: raw}); err != nil {
+	request := rpcMessage{JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: rawParams}
+	if err := c.send(request); err != nil {
 		return err
 	}
 
 	select {
-	case msg := <-ch:
-		if msg.Error != nil {
-			return msg.Error
+	case reply := <-replyCh:
+		if reply.Error != nil {
+			return reply.Error
 		}
-		if out != nil {
-			return json.Unmarshal(msg.Result, out)
+		if out == nil {
+			return nil
 		}
-		return nil
+		return json.Unmarshal(reply.Result, out)
+
 	case <-ctx.Done():
-		_ = c.notify("notifications/cancelled", cancelledParams{RequestID: json.RawMessage(id), Reason: ctx.Err().Error()})
+		cancel := cancelledParams{RequestID: json.RawMessage(id), Reason: ctx.Err().Error()}
+		_ = c.notify("notifications/cancelled", cancel)
 		return ctx.Err()
+
 	case <-c.done:
 		return c.closedErr()
 	}
+}
+
+// newRequest picks the next request id and a channel for its reply.
+func (c *Client) newRequest() (id string, replyCh chan rpcMessage, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return "", nil, c.err
+	}
+	c.nextID++
+	id = strconv.FormatInt(c.nextID, 10)
+	replyCh = make(chan rpcMessage, 1)
+	c.waiting[id] = replyCh
+	return id, replyCh, nil
+}
+
+func (c *Client) forgetRequest(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.waiting, id)
 }
 
 func (c *Client) notify(method string, params any) error {
@@ -178,49 +198,65 @@ func (c *Client) notify(method string, params any) error {
 }
 
 func (c *Client) send(msg rpcMessage) error {
-	b, err := json.Marshal(msg)
+	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	if _, err := c.w.Write(append(b, '\n')); err != nil {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if _, err := c.w.Write(append(data, '\n')); err != nil {
 		c.fail(err)
 		return err
 	}
 	return nil
 }
 
-func (c *Client) readLoop(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for sc.Scan() {
+// readReplies reads messages from the server until the connection ends,
+// and hands each reply to the request waiting for it.
+func (c *Client) readReplies(r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024) // allow lines up to 16 MiB
+	for scanner.Scan() {
 		var msg rpcMessage
-		if err := json.Unmarshal(sc.Bytes(), &msg); err != nil {
-			continue // ignore lines that are not JSON-RPC (stray logging)
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue // not JSON-RPC: stray logging on stdout
 		}
+
+		isRequest := msg.Method != "" && msg.ID != nil
+		isNotification := msg.Method != "" && msg.ID == nil
 		switch {
-		case msg.Method != "" && msg.ID != nil:
-			// A request from the server (sampling, roots, ...): not supported.
-			_ = c.send(rpcMessage{JSONRPC: "2.0", ID: msg.ID, Error: &RPCError{Code: codeMethodNotFound, Message: "not supported by this client"}})
-		case msg.Method != "":
-			// Notification from the server: ignored for now.
+		case isRequest:
+			// The server asks us something (sampling, roots, ...). This
+			// client supports none of it.
+			_ = c.send(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &RPCError{Code: codeMethodNotFound, Message: "not supported by this client"},
+			})
+		case isNotification:
+			// Not used yet.
 		default:
-			c.mu.Lock()
-			ch := c.pending[string(msg.ID)]
-			c.mu.Unlock()
-			if ch != nil {
-				ch <- msg
-			}
+			c.deliverReply(msg)
 		}
 	}
-	err := sc.Err()
+
+	err := scanner.Err()
 	if err == nil {
 		err = io.EOF
 	}
 	c.fail(fmt.Errorf("mcp: read: %w", err))
 }
 
+func (c *Client) deliverReply(msg rpcMessage) {
+	c.mu.Lock()
+	replyCh := c.waiting[string(msg.ID)]
+	c.mu.Unlock()
+	if replyCh != nil {
+		replyCh <- msg // buffered: never blocks
+	}
+}
+
+// fail ends the connection with err. Only the first call has an effect.
 func (c *Client) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

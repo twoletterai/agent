@@ -286,6 +286,18 @@ trained for tool calling.
   file).
 - The `hostinfo` example's `disk_free` tool builds on Linux and macOS only.
 
+## Reading the code
+
+Start with these, in order:
+
+1. `src/cmd/agent/serve.go`: how the agent starts and what it wires
+   together.
+2. `src/internal/session/session.go`: the package comment explains how a
+   session works and lists its files. `turn.go` is the core loop: call the
+   model, run tools, hand over new messages.
+3. `src/internal/server/websocket.go`: how a client connects.
+4. `src/internal/llm/llm.go`, then one provider file, such as `openai.go`.
+
 ## Development
 
 ```bash

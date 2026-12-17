@@ -84,8 +84,12 @@ func (s *Session) submitMessage(in Input) (Event, error) {
 		}
 	}
 	mode := in.Mode
-	if mode == "" {
+	switch mode {
+	case "":
 		mode = ModeSteer
+	case ModeSteer, ModeInterrupt, ModeQueue:
+	default:
+		return Event{}, fmt.Errorf("unknown mode %q (want steer, interrupt or queue)", mode)
 	}
 	msg := userMessage{text: in.Text, mode: mode, model: in.Model}
 
@@ -119,9 +123,6 @@ func (s *Session) submitMessage(in Input) (Event, error) {
 	case mode == ModeQueue:
 		s.queued = append(s.queued, msg)
 		reason = "queued"
-
-	default:
-		return Event{}, fmt.Errorf("unknown mode %q (want steer, interrupt or queue)", mode)
 	}
 
 	s.wakeWorker()
