@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -114,14 +115,34 @@ func TestEnvInvalid(t *testing.T) {
 	}
 }
 
-func TestEnvListenStillNeedsToken(t *testing.T) {
-	t.Setenv("AGENT_LISTEN", "0.0.0.0:7700")
-	t.Setenv("AGENT_TOKEN", "")
-	if _, err := Load(""); err == nil {
-		t.Error("public listen address accepted without a token")
+func TestPlugins(t *testing.T) {
+	p := writeConfig(t, "plugins:\n  enabled: [{name: tcp, settings: {port: 9}}]\n")
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("AGENT_TOKEN", "secret")
-	if _, err := Load(""); err != nil {
-		t.Error(err)
+	if len(c.Plugins.Enabled) != 1 || c.Plugins.Enabled[0].Settings["port"] != 9 {
+		t.Errorf("plugins = %+v", c.Plugins)
+	}
+	if c.Plugins.Dir != filepath.Join(filepath.Dir(p), "plugins") {
+		t.Errorf("plugins dir = %q", c.Plugins.Dir)
+	}
+}
+
+func TestNames(t *testing.T) {
+	host, _ := os.Hostname()
+	c, err := Load(writeConfig(t, "name: Bob\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Name != "Bob" || c.Computer == "" || !strings.HasPrefix(host, c.Computer) {
+		t.Errorf("name %q, computer %q", c.Name, c.Computer)
+	}
+	t.Setenv("AGENT_COMPUTER", "Mac Mini")
+	if c, err = Load(writeConfig(t, "computer: other\n")); err != nil || c.Computer != "Mac Mini" {
+		t.Errorf("computer from env: %v %v", c, err)
+	}
+	if _, err := Load(writeConfig(t, "name: \"a\\nb\"\n")); err == nil {
+		t.Error("line break in a name accepted")
 	}
 }

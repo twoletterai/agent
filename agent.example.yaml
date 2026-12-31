@@ -1,15 +1,29 @@
 # Copy to agent.yaml and edit. Relative paths are relative to this file.
 #
-# Environment variables override these settings when set:
-#   AGENT_LISTEN, AGENT_MODEL (the default model's name), AGENT_MAX_STEPS,
-#   AGENT_SYSTEM_PROMPT, AGENT_MEMORY_DIR, AGENT_TOOLS_DIR,
-#   AGENT_TOOLS_ENABLED (comma-separated; set but empty enables none)
+# AGENT_* environment variables override most settings; the README lists them.
 # The file allowlist (files:) and the model list can only be set here.
 
-# Local only by default. To listen on other interfaces you must set a client
-# token in the environment variable named by token_env.
+# What people call this agent, and the computer it runs on. computer is the
+# host name unless set. Clients see both.
+name: agent
+# computer: Mac Mini
+
+# Where clients connect. Local only by default. Traffic is not encrypted, so
+# do not put this on an untrusted network. Several agents on one computer
+# each need their own port, and their own folder for the files below.
 listen: 127.0.0.1:7700
-token_env: AGENT_TOKEN
+
+# Made on first start: the token clients log in with (or set $AGENT_TOKEN),
+# and the agent's permanent id.
+token_file: data/token
+id_file: data/id
+
+# Other ways for clients to connect. See docs/plugins.md.
+plugins:
+  dir: examples/plugins
+  enabled: []
+#    - name: tcp                  # first run: agent plugin setup tcp
+#      settings: {port: 7701}
 
 # Models this agent may use. A client picks one by name, per session or
 # per message; otherwise default_model is used. API keys come from the

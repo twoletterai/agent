@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"runtime"
 	"strings"
 
@@ -10,7 +9,7 @@ import (
 	"github.com/twoletterai/agent/src/internal/tools"
 )
 
-const basePrompt = `You are an agent running on the machine %q (%s/%s). People and programs send you requests over a connection; your text replies are streamed back to them.
+const basePrompt = `You are %s, an agent running on the computer %q (%s/%s). People and programs send you requests over a connection; your text replies are streamed back to them.
 
 New messages can arrive while you work. They appear in your input marked as new; take them into account before continuing, and change course if they ask you to.
 
@@ -25,8 +24,7 @@ You have your own memory directory, which persists between sessions. Save what y
 //  4. the configured system_prompt;
 //  5. the memory index, MEMORY.md.
 func systemPrompt(cfg *config.Config, ts *toolset) string {
-	host, _ := os.Hostname()
-	parts := []string{fmt.Sprintf(basePrompt, host, runtime.GOOS, runtime.GOARCH)}
+	parts := []string{fmt.Sprintf(basePrompt, cfg.Name, cfg.Computer, runtime.GOOS, runtime.GOARCH)}
 
 	if ts.files != nil {
 		parts = append(parts, describePaths(ts.files))

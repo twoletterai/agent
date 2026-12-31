@@ -63,7 +63,7 @@ func (s *Session) submitInterrupt(in Input) (Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return Event{}, errors.New("session closed")
+		return Event{}, fmt.Errorf("%w: it was closed", ErrNotFound)
 	}
 
 	reason := "idle"
@@ -96,7 +96,7 @@ func (s *Session) submitMessage(in Input) (Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return Event{}, errors.New("session closed")
+		return Event{}, fmt.Errorf("%w: it was closed", ErrNotFound)
 	}
 
 	// reason tells the client what will happen to the message.
@@ -126,7 +126,7 @@ func (s *Session) submitMessage(in Input) (Event, error) {
 	}
 
 	s.wakeWorker()
-	return s.Log.Append(Event{Type: EvAck, ID: in.ID, Reason: reason, Model: in.Model}), nil
+	return s.Log.Append(Event{Type: EvAck, ID: in.ID, Text: in.Text, Reason: reason, Model: in.Model}), nil
 }
 
 // wakeWorker tells the worker there is input. It never blocks: if a

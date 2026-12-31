@@ -2,26 +2,37 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log/slog"
-	"net/http"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
-	"time"
 
+	"github.com/twoletterai/agent/src/internal/auth"
 	"github.com/twoletterai/agent/src/internal/config"
 	"github.com/twoletterai/agent/src/internal/llm"
+	"github.com/twoletterai/agent/src/internal/plugin"
+	"github.com/twoletterai/agent/src/internal/randfile"
 	"github.com/twoletterai/agent/src/internal/server"
 	"github.com/twoletterai/agent/src/internal/session"
 	"github.com/twoletterai/agent/src/internal/toolpkg"
 	"github.com/twoletterai/agent/src/internal/tools"
+	"github.com/twoletterai/agent/src/pkg/protocol"
 )
 
 // serve runs the agent until it gets SIGINT or SIGTERM.
 func serve(cfg *config.Config, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// First, so a second copy of this agent stops here, before it touches
+	// the saved sessions.
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
 
 	toolset, err := loadTools(ctx, cfg, log)
 	if err != nil {
@@ -49,22 +60,69 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 	}
 	defer hub.Close()
 
-	handler := &server.Server{
+	id, _, err := randfile.LoadOrCreate(cfg.IDFile, 8)
+	if err != nil {
+		return err
+	}
+	token, err := clientToken(cfg, log)
+	if err != nil {
+		return err
+	}
+	addr := listener.Addr().(*net.TCPAddr)
+	if !addr.IP.IsLoopback() {
+		log.Warn("other machines can connect, and traffic is not encrypted; use a VPN or a TLS proxy", "addr", addr)
+	}
+
+	for _, p := range cfg.Plugins.Enabled {
+		running, err := plugin.Start(cfg.Plugins.Dir, p, localURL(addr), log)
+		if err != nil {
+			return err
+		}
+		defer running.Close()
+		log.Info("plugin started", "plugin", p.Name)
+	}
+
+	api := &server.Server{
+		Agent:  protocol.Agent{ID: id, Name: cfg.Name, Computer: cfg.Computer},
 		Hub:    hub,
 		Tools:  toolset.registry,
 		Models: models,
-		Token:  cfg.Token,
+		Token:  token,
 		Log:    log,
 	}
-	if cfg.Token == "" {
-		log.Warn("no client token set; only local connections are accepted", "env", cfg.TokenEnv)
-	}
 	log.Info("listening",
-		"addr", cfg.Listen,
+		"name", cfg.Name,
+		"computer", cfg.Computer,
+		"url", "ws://"+addr.String(),
 		"models", models.Names(),
 		"default_model", models.Default(),
 		"tools", len(toolset.registry.List()))
-	return listen(ctx, cfg.Listen, handler.Handler())
+	return api.Serve(ctx, listener)
+}
+
+// clientToken is $AGENT_TOKEN, or else the one in the token file, which is
+// made if there is none.
+func clientToken(cfg *config.Config, log *slog.Logger) (auth.Token, error) {
+	if cfg.Token != "" {
+		return auth.NewToken(cfg.Token)
+	}
+	token, created, err := randfile.LoadOrCreate(cfg.TokenFile, 32)
+	if err != nil {
+		return auth.Token{}, err
+	}
+	if created {
+		log.Info("made a client token", "file", cfg.TokenFile)
+	}
+	return auth.NewToken(token)
+}
+
+// localURL is where programs on this machine reach the agent.
+func localURL(addr *net.TCPAddr) string {
+	host := addr.IP
+	if host.IsUnspecified() { // listening on every interface
+		host = net.IPv4(127, 0, 0, 1)
+	}
+	return "ws://" + net.JoinHostPort(host.String(), strconv.Itoa(addr.Port))
 }
 
 // toolset is every tool the model can call, and what they were built
@@ -144,26 +202,4 @@ func openSessions(cfg *config.Config, agent *session.Agent, log *slog.Logger) (*
 	}
 	log.Info("sessions saved to disk", "dir", cfg.SessionsDir, "restored", restored)
 	return hub, nil
-}
-
-// listen serves HTTP on addr until ctx ends, then shuts down, giving open
-// requests a few seconds to finish.
-func listen(ctx context.Context, addr string, handler http.Handler) error {
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdownCtx)
-	}()
-
-	err := srv.ListenAndServe()
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
 }

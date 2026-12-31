@@ -4,8 +4,9 @@ An edge AI agent with personas, memory, etc.
 
 A single Go binary that runs on a machine. It has its own memory directory,
 access only to the files you allow, and tools that come from tool packages.
-Clients connect over WebSocket and can keep talking to the agent while it
-works.
+Clients connect over WebSocket, with JSON-RPC, and can keep talking to the
+agent while it works. Each agent has a name, so you can run several, on one
+computer or many.
 
 ## Layout
 
@@ -14,10 +15,15 @@ src/                  the agent (one Go module)
   cmd/agent           the server
   cmd/agentctl        a terminal client
   internal/           sessions, built-in tools, tool package loader, server
+  pkg/protocol        the messages between clients and the agent
   pkg/mcp             minimal MCP client and server, for Go tool packages
 examples/tools/       example tool packages
   hostinfo/           a working Go tool package (its own Go module)
   s3/                 a template that wraps an existing S3 MCP server
+examples/plugins/     example connection plugins
+  tcp/                plain TCP, in Python
+docs/protocol.md      how to write a client
+docs/plugins.md       how to write a connection plugin
 agent.example.yaml    example config
 docker/               Dockerfile and the config used in the image
 docker-compose.yaml   how to run it with Docker Compose
@@ -33,7 +39,8 @@ ant auth login                # or: export ANTHROPIC_API_KEY=...
 ./bin/agent                   # listens on 127.0.0.1:7700
 ```
 
-In another terminal:
+On first start the agent makes a random client token in `data/token`. In
+another terminal, from the same folder (so that `agentctl` finds the token):
 
 ```bash
 ./bin/agentctl -session main
@@ -52,18 +59,17 @@ typing:
 ## Docker
 
 ```bash
-export AGENT_TOKEN=$(openssl rand -hex 32)   # clients send this token
 export ANTHROPIC_API_KEY=...                 # Claude API key
 docker compose up --build -d
-AGENT_TOKEN=$AGENT_TOKEN ./bin/agentctl      # or: docker compose exec agent agentctl
+docker compose exec agent agentctl
 ```
 
 `docker/Dockerfile` builds the agent, `agentctl` and the example tool
-packages into a small Debian image that runs as a non-root user. Inside the
-container the agent listens on all interfaces, so it refuses to start
-without `AGENT_TOKEN`; Compose publishes the port on `127.0.0.1` only. The
-agent's memory and shared files live in the `agent-data` volume at `/data`.
-The config is `docker/agent.yaml`; `docker-compose.yaml` shows how to mount
+packages into a small Debian image that runs as a non-root user. The
+port is published on `127.0.0.1` only. The agent's memory, sessions, shared
+files and client token live in the `agent-data` volume at `/data`. To
+connect from outside the container, set your own token in `AGENT_TOKEN`, for
+both the agent and the client. The config is `docker/agent.yaml`; `docker-compose.yaml` shows how to mount
 your own config, tool packages or shared files.
 
 To build the image on its own:
@@ -79,7 +85,11 @@ environment variables override the file when set:
 
 | Variable | Setting |
 |---|---|
+| `AGENT_NAME` | `name` |
+| `AGENT_COMPUTER` | `computer` |
 | `AGENT_LISTEN` | `listen` |
+| `AGENT_TOKEN_FILE` | `token_file` |
+| `AGENT_PLUGINS_DIR` | `plugins.dir` |
 | `AGENT_MODEL` | `default_model` (a model's name) |
 | `AGENT_MAX_STEPS` | `max_steps` |
 | `AGENT_MAX_EVENTS` | `max_events` |
@@ -93,21 +103,32 @@ Paths given this way are relative to the working directory. The file
 allowlist (`files:`) and the model list (`models:`) can only be set in the
 file, so what the agent can reach stays in one reviewed place.
 
-Secrets are only ever read from the environment: the client token from
-`AGENT_TOKEN` (the name is set by `token_env`), the Claude API key from
-`ANTHROPIC_API_KEY`, and each tool package's declared `secrets`.
+Secrets never go in `agent.yaml`. The client token is `AGENT_TOKEN` or, if
+that is not set, the content of `token_file`. The Claude API key comes from
+`ANTHROPIC_API_KEY`, and each package's declared `secrets` from the
+environment.
+
+### Names, and several agents on one computer
+
+`name` is what people call the agent and `computer` what they call the
+machine (by default its host name). The agent knows both, and tells clients
+when they log in, along with a permanent `id` that survives renaming.
+
+To run several agents on one computer, give each its own folder with its own
+`agent.yaml`, `name` and `listen` port. Tokens, ids, memory and sessions are
+kept in `data/` beside each `agent.yaml`, so they stay apart.
 
 ## How it fits together
 
 ```
-client ──WebSocket──▶ server ──▶ session ──▶ model (Claude API, or a local / OpenAI-compatible server)
-                                    │
-                                    ├── built-in tools: files (allowlist), memory
-                                    └── tool packages ──stdio MCP──▶ tool processes
+client ──JSON-RPC over WebSocket──▶ server ──▶ session ──▶ model (Claude API, or a local / OpenAI-compatible server)
+             ▲                                       │
+connection plugin (optional)                         ├── built-in tools: files (allowlist), memory
+                                                     └── tool packages ──stdio MCP──▶ tool processes
 ```
 
 - **Session** (`src/internal/session`): one conversation. It keeps a numbered
-  event log, so a client that drops can reconnect with `?since=<seq>` and
+  event log, so a client that drops can reconnect with `since` and
   miss nothing. Between every model call and tool call it checks for new
   messages; that checkpoint is what lets the agent change course mid-task.
 - **Saved sessions** (`src/internal/session/store.go`): each session is a
@@ -117,7 +138,7 @@ client ──WebSocket──▶ server ──▶ session ──▶ model (Claude
   data/sessions/<id>/
     meta.json       id, model, creation time
     history.jsonl   the conversation sent to the model, one change per line
-    events.jsonl    the event log clients replay with ?since=N
+    events.jsonl    the event log clients replay
   ```
 
   Lines are appended as they happen, so a crash loses at most the line being
@@ -144,42 +165,17 @@ client ──WebSocket──▶ server ──▶ session ──▶ model (Claude
 - **Models** (`src/internal/llm`): see below.
 - **Tool packages** (`src/internal/toolpkg`): see below.
 
-## Protocol
+## Clients and plugins
 
-`GET /v1/sessions/{id}/ws?since=N` opens a WebSocket (the session is created
-if new). Send JSON inputs; receive JSON events.
+Clients speak JSON-RPC 2.0 over WebSocket. [docs/protocol.md](docs/protocol.md)
+describes every message. There is no other way in, unless you enable a
+connection plugin: a separate program, in any language, that clients connect
+to instead and that passes their messages on.
+[docs/plugins.md](docs/plugins.md) explains how to write one.
 
-```jsonc
-// client → agent
-{"type":"message", "id":"c1", "text":"...", "mode":"steer"}   // or "interrupt", "queue"
-{"type":"message", "id":"c2", "text":"...", "model":"local"}  // switch model (optional)
-{"type":"interrupt", "id":"c3"}
-
-// agent → client (every event has seq and time)
-{"seq":1, "type":"ack", "id":"c1", "reason":"starting"}   // or at_checkpoint, interrupting, queued
-{"seq":2, "type":"turn_start", "model":"opus"}
-{"seq":3, "type":"text_delta", "text":"Let me look"}
-{"seq":4, "type":"tool_call", "name":"read_file", "tool_use_id":"toolu_...", "input":{...}}
-{"seq":5, "type":"tool_result", "name":"read_file", "tool_use_id":"toolu_...", "text":"...", "is_error":false}
-{"seq":6, "type":"steered", "text":"1 message(s)"}
-{"seq":7, "type":"turn_end", "reason":"done"}             // or interrupted, error, refusal, max_steps
-{"seq":8, "type":"model", "model":"local"}                // the session switched model
-```
-
-`?model=NAME` on the WebSocket URL picks the model of a new session.
-
-Plain HTTP works too, for clients that only need to send a command or check
-the latest output:
-
-```
-GET  /v1/sessions                     list sessions -> [{"id", "model"}]
-POST /v1/sessions                     create a session; body {"model": ...} optional -> {"id", "model"}
-DELETE /v1/sessions/{id}              stop a session and delete its saved files
-POST /v1/sessions/{id}/input          send one input -> its ack event
-GET  /v1/sessions/{id}/events?since=N events after seq N
-GET  /v1/tools                        the tools the model can call
-GET  /v1/models                       the models clients may choose from, and the default
-GET  /healthz
+```bash
+./bin/agent plugin list
+./bin/agent plugin setup tcp
 ```
 
 ## Tool packages
@@ -224,10 +220,11 @@ template for wrapping an existing S3 MCP server.
 
 ## Security defaults
 
-- Listens on `127.0.0.1` only. To listen on another address you must set a
-  client token in `$AGENT_TOKEN`; clients send it as
-  `Authorization: Bearer <token>` (or `?token=` from a browser).
-- Cross-origin browser WebSocket connections are rejected.
+- Every client must log in with the client token, on every connection,
+  including through a plugin. The token is random and made on first start.
+- Listens on `127.0.0.1` only. Traffic is not encrypted, so to connect from
+  another computer use a VPN, an SSH tunnel or a TLS proxy.
+- Browser connections from other websites are rejected.
 - File access is limited to the allowlist, checked after following symlinks.
 - Tool inputs are checked against the tool's schema before a tool runs.
 
@@ -278,9 +275,12 @@ trained for tool calling.
 ## Not done yet
 
 - `history.jsonl` grows with the conversation; delete old sessions with
-  `DELETE /v1/sessions/{id}`.
+  `session.delete`.
 - No context compaction yet, so a very long session will eventually hit the
   context window.
+- No built-in encryption (TLS), and one token gives full access: there are no
+  separate users or roles.
+- No way to find agents on other computers.
 - No checksums or signatures on tool packages, and no per-package network limits.
 - No approval step for dangerous tool calls (for example, overwriting a
   file).
@@ -295,7 +295,7 @@ Start with these, in order:
 2. `src/internal/session/session.go`: the package comment explains how a
    session works and lists its files. `turn.go` is the core loop: call the
    model, run tools, hand over new messages.
-3. `src/internal/server/websocket.go`: how a client connects.
+3. `src/internal/server/server.go` and `conn.go`: how a client connects.
 4. `src/internal/llm/llm.go`, then one provider file, such as `openai.go`.
 
 ## Development

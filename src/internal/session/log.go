@@ -16,7 +16,7 @@ type Event struct {
 	Type string    `json:"type"`
 
 	ID        string          `json:"id,omitempty"`   // ack: the client's message id
-	Text      string          `json:"text,omitempty"` // text_delta, error, tool_result
+	Text      string          `json:"text,omitempty"` // ack (the user's message), text_delta, error, tool_result
 	Name      string          `json:"name,omitempty"` // tool_call, tool_result: the tool's name
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"` // tool_call
@@ -51,6 +51,7 @@ type Log struct {
 	next   int64   // the seq of the next event
 	max    int
 	subs   map[chan Event]struct{}
+	closed bool
 
 	// saver, if set, keeps a copy of the log on disk.
 	saver eventSaver
@@ -205,6 +206,10 @@ func (l *Log) Subscribe(seq int64) (backlog []Event, ch <-chan Event, cancel fun
 	defer l.mu.Unlock()
 
 	c := make(chan Event, 1024)
+	if l.closed {
+		close(c)
+		return l.since(seq), c, func() {}
+	}
 	l.subs[c] = struct{}{}
 	cancel = func() {
 		l.mu.Lock()
@@ -215,4 +220,23 @@ func (l *Log) Subscribe(seq int64) (backlog []Event, ch <-chan Event, cancel fun
 		}
 	}
 	return l.since(seq), c, cancel
+}
+
+// Close ends every subscription, once its pending events are read. Later
+// subscribers get the kept events and an already closed channel.
+func (l *Log) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	for ch := range l.subs {
+		close(ch)
+		delete(l.subs, ch)
+	}
+}
+
+// Closed reports whether Close was called.
+func (l *Log) Closed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
 }

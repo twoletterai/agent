@@ -15,6 +15,14 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // ErrNotFound is returned for a session that does not exist.
 var ErrNotFound = errors.New("no such session")
 
+// ErrExists is returned when creating a session whose id is taken.
+var ErrExists = errors.New("session already exists")
+
+// ValidID reports whether id can name a session.
+func ValidID(id string) bool {
+	return validID.MatchString(id)
+}
+
 // Hub holds the agent's sessions.
 type Hub struct {
 	agent *Agent
@@ -85,10 +93,6 @@ func (h *Hub) restore(id string) (*Session, error) {
 // Get returns the session with this id. If there is none and create is
 // set, it creates one using model ("" for the agent's default).
 func (h *Hub) Get(id string, create bool, model string) (*Session, error) {
-	if !validID.MatchString(id) {
-		return nil, fmt.Errorf("invalid session id %q", id)
-	}
-
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -98,17 +102,15 @@ func (h *Hub) Get(id string, create bool, model string) (*Session, error) {
 	if !create {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
 	}
-	s, err := h.create(id, model)
-	if err != nil {
-		return nil, err
-	}
-	h.sessions[id] = s
-	return s, nil
+	return h.create(id, model)
 }
 
-// create makes a new session, saved if the hub has a store, and starts
-// its worker.
+// create makes a new session, saved if the hub has a store, starts its
+// worker and adds it to the hub. The caller holds h.mu.
 func (h *Hub) create(id, model string) (*Session, error) {
+	if !validID.MatchString(id) {
+		return nil, fmt.Errorf("invalid session id %q", id)
+	}
 	if model == "" {
 		model = h.agent.Models.Default()
 	}
@@ -127,14 +129,25 @@ func (h *Hub) create(id, model string) (*Session, error) {
 
 	s := newSession(id, h.agent, model, st)
 	go s.work()
+	h.sessions[id] = s
 	return s, nil
 }
 
-// Create starts a session with a random id.
-func (h *Hub) Create(model string) (*Session, error) {
-	b := make([]byte, 8)
-	rand.Read(b)
-	return h.Get("s_"+hex.EncodeToString(b), true, model)
+// Create starts a new session. id "" picks a random one; model "" uses the
+// agent's default.
+func (h *Hub) Create(id, model string) (*Session, error) {
+	if id == "" {
+		b := make([]byte, 8)
+		rand.Read(b)
+		id = "s_" + hex.EncodeToString(b)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, taken := h.sessions[id]; taken {
+		return nil, fmt.Errorf("%w: %q", ErrExists, id)
+	}
+	return h.create(id, model)
 }
 
 // Delete stops a session and removes it, from disk too.

@@ -8,66 +8,76 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/twoletterai/agent/src/internal/config"
 	"github.com/twoletterai/agent/src/internal/toolpkg"
 )
 
-const toolUsage = "usage: agent tool list | agent tool setup NAME [-yes]"
+const toolUsage = "usage: agent tool|plugin list | agent tool|plugin setup NAME [-yes]"
 
 // toolCommand runs `agent tool ...`.
 func toolCommand(cfg *config.Config, args []string) {
+	packageCommand(cfg.Tools.Dir, cfg.Tools.Enabled, args)
+}
+
+// pluginCommand runs `agent plugin ...`.
+func pluginCommand(cfg *config.Config, args []string) {
+	var enabled []string
+	for _, p := range cfg.Plugins.Enabled {
+		enabled = append(enabled, p.Name)
+	}
+	packageCommand(cfg.Plugins.Dir, enabled, args)
+}
+
+// packageCommand lists or sets up the packages in dir.
+func packageCommand(dir string, enabled, args []string) {
 	if len(args) == 0 {
 		fail(errors.New(toolUsage))
 	}
 	switch args[0] {
 	case "list":
-		listToolPackages(cfg)
+		listPackages(dir, enabled)
 	case "setup":
 		if len(args) < 2 {
 			fail(errors.New(toolUsage))
 		}
-		setupToolPackage(cfg, args[1], args[2:])
+		setupPackage(dir, args[1], args[2:])
 	default:
-		fail(fmt.Errorf("unknown tool command %q; %s", args[0], toolUsage))
+		fail(fmt.Errorf("unknown command %q; %s", args[0], toolUsage))
 	}
 }
 
-// listToolPackages prints every package folder in the tools folder, and
+// listPackages prints every package folder in dir, and
 // whether it is enabled.
-func listToolPackages(cfg *config.Config) {
-	enabled := map[string]bool{}
-	for _, name := range cfg.Tools.Enabled {
-		enabled[name] = true
-	}
-
-	entries, _ := os.ReadDir(cfg.Tools.Dir)
+func listPackages(dir string, enabled []string) {
+	entries, _ := os.ReadDir(dir)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		pkg, err := toolpkg.Load(filepath.Join(cfg.Tools.Dir, entry.Name()))
+		pkg, err := toolpkg.Load(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			fmt.Printf("%-16s INVALID: %v\n", entry.Name(), err)
 			continue
 		}
 		state := "disabled"
-		if enabled[pkg.Name] {
+		if slices.Contains(enabled, pkg.Name) {
 			state = "enabled"
 		}
 		fmt.Printf("%-16s %-12s %-9s %s\n", pkg.Name, pkg.Kind, state, pkg.Description)
 	}
 }
 
-// setupToolPackage shows a package's setup script and runs it once the
+// setupPackage shows a package's setup script and runs it once the
 // user agrees (or straight away with -yes).
-func setupToolPackage(cfg *config.Config, name string, args []string) {
+func setupPackage(dir, name string, args []string) {
 	flags := flag.NewFlagSet("setup", flag.ExitOnError)
 	yes := flags.Bool("yes", false, "run without asking")
 	flags.Parse(args)
 
-	pkg, err := toolpkg.Load(filepath.Join(cfg.Tools.Dir, name))
+	pkg, err := toolpkg.Load(filepath.Join(dir, name))
 	if err != nil {
 		fail(err)
 	}
@@ -76,11 +86,11 @@ func setupToolPackage(cfg *config.Config, name string, args []string) {
 		fail(err)
 	}
 	if path == "" {
-		fmt.Printf("tool package %s has no setup script\n", pkg.Name)
+		fmt.Printf("%s has no setup script\n", pkg.Name)
 		return
 	}
 
-	fmt.Printf("Setup script for tool package %s (%s):\n\n%s\n", pkg.Name, path, script)
+	fmt.Printf("Setup script for %s (%s):\n\n%s\n", pkg.Name, path, script)
 	if !*yes && !confirm("Run it on this machine?") {
 		fmt.Println("not run")
 		return

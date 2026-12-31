@@ -5,25 +5,34 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/twoletterai/agent/src/internal/llm"
+	"github.com/twoletterai/agent/src/internal/plugin"
 	"github.com/twoletterai/agent/src/internal/tools"
 )
 
 // Config is agent.yaml.
 type Config struct {
-	// Listen is the address for HTTP and WebSocket clients.
+	// Name is what people call this agent. Computer is what they call the
+	// machine it runs on; the default is its host name.
+	Name     string `yaml:"name"`
+	Computer string `yaml:"computer"`
+	// IDFile holds the agent's permanent id. It is made on first use.
+	IDFile string `yaml:"id_file"`
+
+	// Listen is the address for WebSocket clients.
 	Listen string `yaml:"listen"`
-	// TokenEnv names the environment variable holding the client token.
-	// The token itself never goes in this file.
-	TokenEnv string `yaml:"token_env"`
+	// TokenFile holds the client token. It is made on first use.
+	// $AGENT_TOKEN is used instead if set.
+	TokenFile string `yaml:"token_file"`
 
 	// Models the agent may use. Clients pick one by name; DefaultModel is
 	// used when they do not. See llm.ModelConfig for the fields.
@@ -56,7 +65,13 @@ type Config struct {
 		Enabled []string `yaml:"enabled"`
 	} `yaml:"tools"`
 
-	// Token is read from TokenEnv at load time.
+	// Plugins give clients other ways to connect. See internal/plugin.
+	Plugins struct {
+		Dir     string          `yaml:"dir"`
+		Enabled []plugin.Config `yaml:"enabled"`
+	} `yaml:"plugins"`
+
+	// Token is $AGENT_TOKEN.
 	Token string `yaml:"-"`
 }
 
@@ -95,7 +110,14 @@ func Load(path string) (*Config, error) {
 	if err := c.applyEnv(os.LookupEnv); err != nil {
 		return nil, err
 	}
-	c.Token = os.Getenv(c.TokenEnv)
+	c.Token = os.Getenv(EnvToken)
+	if c.Computer == "" {
+		host, err := os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("could not get the host name; set computer: %w", err)
+		}
+		c.Computer = strings.TrimSuffix(host, ".local") // macOS adds it
+	}
 
 	if err := c.validate(); err != nil {
 		return nil, err
@@ -106,7 +128,9 @@ func Load(path string) (*Config, error) {
 func defaults() *Config {
 	c := &Config{
 		Listen:       "127.0.0.1:7700",
-		TokenEnv:     "AGENT_TOKEN",
+		Name:         "agent",
+		IDFile:       "data/id",
+		TokenFile:    "data/token",
 		MaxSteps:     50,
 		MaxEvents:    10000,
 		MemoryDir:    "data/memory",
@@ -114,6 +138,7 @@ func defaults() *Config {
 		MaxReadBytes: 256 * 1024,
 	}
 	c.Tools.Dir = "tools"
+	c.Plugins.Dir = "plugins"
 	return c
 }
 
@@ -143,6 +168,9 @@ func (c *Config) makePathsRelativeTo(base string) {
 	c.MemoryDir = join(c.MemoryDir)
 	c.SessionsDir = join(c.SessionsDir)
 	c.Tools.Dir = join(c.Tools.Dir)
+	c.Plugins.Dir = join(c.Plugins.Dir)
+	c.TokenFile = join(c.TokenFile)
+	c.IDFile = join(c.IDFile)
 	for i := range c.Files {
 		c.Files[i].Path = join(c.Files[i].Path)
 	}
@@ -151,7 +179,12 @@ func (c *Config) makePathsRelativeTo(base string) {
 // Environment variables that override settings from the file. Paths given
 // this way are relative to the working directory, not the config file.
 const (
+	EnvName         = "AGENT_NAME"
+	EnvComputer     = "AGENT_COMPUTER"
 	EnvListen       = "AGENT_LISTEN"
+	EnvToken        = "AGENT_TOKEN"
+	EnvTokenFile    = "AGENT_TOKEN_FILE"
+	EnvPluginsDir   = "AGENT_PLUGINS_DIR"
 	EnvModel        = "AGENT_MODEL" // name of the default model
 	EnvMaxSteps     = "AGENT_MAX_STEPS"
 	EnvMaxEvents    = "AGENT_MAX_EVENTS"
@@ -168,7 +201,11 @@ const (
 // The file allowlist and the model list cannot be set this way: they say
 // what the agent can reach, and belong in a reviewed file.
 func (c *Config) applyEnv(lookup func(string) (string, bool)) error {
+	setString(lookup, EnvName, &c.Name)
+	setString(lookup, EnvComputer, &c.Computer)
 	setString(lookup, EnvListen, &c.Listen)
+	setString(lookup, EnvTokenFile, &c.TokenFile)
+	setString(lookup, EnvPluginsDir, &c.Plugins.Dir)
 	setString(lookup, EnvModel, &c.DefaultModel)
 	setString(lookup, EnvSystemPrompt, &c.SystemPrompt)
 	setString(lookup, EnvMemoryDir, &c.MemoryDir)
@@ -218,6 +255,12 @@ func setInt(lookup func(string) (string, bool), name string, dst *int) error {
 
 // validate reports settings that cannot work, or are unsafe.
 func (c *Config) validate() error {
+	if !validLabel(c.Name) {
+		return fmt.Errorf("name must be 1 to 64 printable characters, not %q", c.Name)
+	}
+	if !validLabel(c.Computer) {
+		return fmt.Errorf("computer must be 1 to 64 printable characters, not %q", c.Computer)
+	}
 	if c.MaxSteps <= 0 {
 		return fmt.Errorf("max_steps must be positive")
 	}
@@ -238,22 +281,13 @@ func (c *Config) validate() error {
 	if !names[c.DefaultModel] {
 		return fmt.Errorf("default model %q is not one of the configured models", c.DefaultModel)
 	}
-	if c.Token == "" && !IsLoopback(c.Listen) {
-		return fmt.Errorf("listen address %s is reachable from other machines: set a client token in $%s",
-			c.Listen, c.TokenEnv)
-	}
 	return nil
 }
 
-// IsLoopback reports whether addr only accepts local connections.
-func IsLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
+// validLabel reports whether s can name an agent or a computer.
+func validLabel(s string) bool {
+	if s == "" || strings.TrimSpace(s) != s || utf8.RuneCountInString(s) > 64 {
 		return false
 	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return !strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) })
 }

@@ -3,6 +3,7 @@
 //	agent [-config agent.yaml]                     serve (serve.go)
 //	agent [-config agent.yaml] tool list           list the tool packages found (toolcmd.go)
 //	agent [-config agent.yaml] tool setup NAME     show and run a tool package's setup script
+//	agent [-config agent.yaml] plugin list|setup   the same for plugins
 package main
 
 import (
@@ -42,6 +43,8 @@ func main() {
 		}
 	case "tool":
 		toolCommand(cfg, args)
+	case "plugin":
+		pluginCommand(cfg, args)
 	default:
 		fail(fmt.Errorf("unknown command %q", command))
 	}

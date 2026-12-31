@@ -1,16 +1,14 @@
 # Run the agent in Docker:
 #
-#   export AGENT_TOKEN=$(openssl rand -hex 32)   # clients send this token
 #   export ANTHROPIC_API_KEY=...                 # Claude API key
-#   docker compose up --build
-#
-# Then connect from this machine:
-#
-#   AGENT_TOKEN=$AGENT_TOKEN ./bin/agentctl
-#
-# or from inside the container:
-#
+#   docker compose up --build -d
 #   docker compose exec agent agentctl
+#
+# To connect from outside the container, also set AGENT_TOKEN to a token of
+# your own, for both the agent and the client:
+#
+#   export AGENT_TOKEN=$(openssl rand -hex 32)
+#   ./bin/agentctl
 
 services:
   agent:
@@ -21,12 +19,16 @@ services:
     restart: unless-stopped
 
     # Published on this machine's loopback only. Change to "7700:7700" to
-    # accept connections from other machines (the token is still required).
+    # accept connections from other machines. Traffic is not encrypted.
     ports:
       - "127.0.0.1:7700:7700"
 
     environment:
-      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN to a client token}
+      AGENT_NAME: ${AGENT_NAME:-agent}
+      # What people call this computer; the container cannot see its name.
+      AGENT_COMPUTER: ${AGENT_COMPUTER:-docker}
+      # If empty, the agent makes a token in /data/token.
+      AGENT_TOKEN: ${AGENT_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY}
       # Settings from docker/agent.yaml can be overridden here:
       # AGENT_MODEL: opus               # the default model, by name

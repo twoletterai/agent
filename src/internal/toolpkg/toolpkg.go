@@ -35,13 +35,19 @@ import (
 	"github.com/twoletterai/agent/src/pkg/mcp"
 )
 
-// ManifestFile is the name of a tool package's manifest.
-const ManifestFile = "tool.yaml"
+// Names of the manifest: a tool package has the first, a plugin (see
+// internal/plugin) the second.
+const (
+	ManifestFile       = "tool.yaml"
+	PluginManifestFile = "plugin.yaml"
+)
 
-// Kinds of tool package.
+// Kinds of tool package, then the kind of a plugin.
 const (
 	KindInstructions = "instructions"
 	KindMCP          = "mcp"
+
+	KindConnection = "connection"
 )
 
 // Manifest is the contents of tool.yaml.
@@ -83,20 +89,29 @@ type Package struct {
 	client *mcp.Client // the running process; nil until started
 }
 
-// Load reads one tool package folder.
+// Load reads one tool package or plugin folder.
 func Load(dir string) (*Package, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(filepath.Join(abs, ManifestFile))
+	manifest := ManifestFile
+	raw, err := os.ReadFile(filepath.Join(abs, manifest))
+	if errors.Is(err, os.ErrNotExist) {
+		manifest = PluginManifestFile
+		raw, err = os.ReadFile(filepath.Join(abs, manifest))
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	p := &Package{Dir: abs}
 	if err := yaml.Unmarshal(raw, &p.Manifest); err != nil {
-		return nil, fmt.Errorf("%s: %w", ManifestFile, err)
+		return nil, fmt.Errorf("%s: %w", manifest, err)
+	}
+	isPlugin := p.Kind == KindConnection
+	if isPlugin != (manifest == PluginManifestFile) {
+		return nil, fmt.Errorf("%s: kind %q does not belong in %s", dir, p.Kind, manifest)
 	}
 	if err := p.Manifest.check(dir); err != nil {
 		return nil, err
@@ -115,9 +130,9 @@ func (m *Manifest) check(dir string) error {
 	switch m.Kind {
 	case KindInstructions:
 		return nil
-	case KindMCP:
+	case KindMCP, KindConnection:
 		if m.Run.Command == "" {
-			return fmt.Errorf("tool package %s: kind mcp needs run.command", m.Name)
+			return fmt.Errorf("tool package %s: kind %s needs run.command", m.Name, m.Kind)
 		}
 		return nil
 	default:
@@ -215,6 +230,18 @@ func (p *Package) command() (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// Command builds the command that starts a plugin, with extra environment
+// variables. Its stderr goes to log.
+func (p *Package) Command(log *slog.Logger, env ...string) (*exec.Cmd, error) {
+	p.log = log
+	cmd, err := p.command()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Env = append(cmd.Env, env...)
+	return cmd, nil
+}
+
 // environment is the package process's environment. It is kept small: a
 // few basics from the agent's own environment, then only what the
 // manifest declares.
@@ -295,8 +322,12 @@ func (p *Package) Close() {
 // the registry. An instructions package has no tools.
 func (p *Package) Start(ctx context.Context, log *slog.Logger) ([]tools.Tool, error) {
 	p.log = log
-	if p.Kind != KindMCP {
+	switch p.Kind {
+	case KindMCP:
+	case KindInstructions:
 		return nil, nil
+	default:
+		return nil, fmt.Errorf("%s is a plugin: name it under plugins.enabled, not tools.enabled", p.Name)
 	}
 
 	client, err := p.connect(ctx)

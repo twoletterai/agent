@@ -1,5 +1,5 @@
 // Command agentctl is a small terminal client for the agent. It connects
-// over WebSocket, prints the session's events as they stream, and sends what
+// over WebSocket and logs in, prints the session's events as they stream, and sends what
 // you type, including while the agent is working.
 //
 //	text          send a message (steer: handled at the next checkpoint)
@@ -8,6 +8,8 @@
 //	/stop         interrupt without a new message
 //	/model NAME   use this model from your next message on
 //	/quit         exit
+//
+// It logs in with the token in $AGENT_TOKEN, or else in the token file.
 package main
 
 import (
@@ -16,99 +18,165 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-)
 
-// input is a message to the agent; see session.Input.
-type input struct {
-	Type  string `json:"type"`
-	ID    string `json:"id,omitempty"`
-	Text  string `json:"text,omitempty"`
-	Mode  string `json:"mode,omitempty"`
-	Model string `json:"model,omitempty"`
-}
+	"github.com/twoletterai/agent/src/pkg/protocol"
+)
 
 func main() {
 	addr := flag.String("addr", "ws://127.0.0.1:7700", "agent address")
+	tokenFile := flag.String("token-file", envOr("AGENT_TOKEN_FILE", "data/token"), "file holding the client token")
 	sessionID := flag.String("session", "main", "session id (created if new)")
 	since := flag.Int64("since", 0, "replay events after this seq")
 	verbose := flag.Bool("v", false, "show full tool inputs and results")
 	model := flag.String("model", "", "model to use (default: the session's current model)")
 	flag.Parse()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	conn, err := connect(ctx, *addr, *sessionID, *since, *model)
+	token, err := readToken(*tokenFile)
 	if err != nil {
 		fail(err)
 	}
-	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ws, _, err := websocket.Dial(ctx, *addr, nil)
+	if err != nil {
+		fail(err)
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(16 * 1024 * 1024)
+	c := &client{ws: ws, session: *sessionID, lastSeq: *since}
+
+	if err := c.login(ctx, token); err != nil {
+		fail(fmt.Errorf("log in: %w", err))
+	}
+	if err := c.attach(ctx, *model); err != nil {
+		fail(err)
+	}
 
 	go func() {
 		defer cancel()
-		printEvents(ctx, conn, *verbose)
+		c.printMessages(ctx, *verbose)
 	}()
 
-	sendTypedLines(ctx, conn, *model)
+	c.sendTypedLines(ctx, *model)
 }
 
-// connect opens the session's WebSocket. The token, if any, comes from
-// $AGENT_TOKEN.
-func connect(ctx context.Context, addr, sessionID string, since int64, model string) (
-	*websocket.Conn, error) {
-
-	u, err := url.Parse(addr)
-	if err != nil {
-		return nil, err
+func envOr(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
 	}
-	u.Path = "/v1/sessions/" + url.PathEscape(sessionID) + "/ws"
-	query := url.Values{"since": {strconv.FormatInt(since, 10)}}
-	if model != "" {
-		query.Set("model", model)
-	}
-	u.RawQuery = query.Encode()
+	return fallback
+}
 
-	header := http.Header{}
+// readToken returns $AGENT_TOKEN, or else what the token file holds.
+func readToken(file string) (string, error) {
 	if token := os.Getenv("AGENT_TOKEN"); token != "" {
-		header.Set("Authorization", "Bearer "+token)
+		return token, nil
 	}
-
-	conn, _, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPHeader: header})
+	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("no client token: set $AGENT_TOKEN or -token-file (%w)", err)
 	}
-	conn.SetReadLimit(16 * 1024 * 1024)
-	return conn, nil
+	return strings.TrimSpace(string(data)), nil
 }
 
-// printEvents prints events until the connection ends, then says how to
-// resume where it left off.
-func printEvents(ctx context.Context, conn *websocket.Conn, verbose bool) {
-	var lastSeq int64
+// client is a connection to the agent, attached to one session.
+type client struct {
+	ws      *websocket.Conn
+	session string
+	nextID  atomic.Int64
+	lastSeq int64 // the last event seen
+}
+
+// request sends a JSON-RPC request. Its reply arrives like any message.
+func (c *client) request(ctx context.Context, method string, params any) error {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	id := strconv.FormatInt(c.nextID.Add(1), 10)
+	return wsjson.Write(ctx, c.ws, protocol.Message{
+		JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: raw,
+	})
+}
+
+// login must come first, so the next message is its reply.
+func (c *client) login(ctx context.Context, token string) error {
+	if err := c.request(ctx, protocol.MethodLogin, protocol.LoginParams{Token: token}); err != nil {
+		return err
+	}
+	var reply protocol.Message
+	if err := wsjson.Read(ctx, c.ws, &reply); err != nil {
+		return err
+	}
+	if reply.Error != nil {
+		return reply.Error
+	}
+	var info protocol.Info
+	if err := json.Unmarshal(reply.Result, &info); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[connected to %s on %s, session %s; models: %s]\n",
+		info.Agent.Name, info.Agent.Computer, c.session, strings.Join(info.Models, ", "))
+	return nil
+}
+
+func (c *client) attach(ctx context.Context, model string) error {
+	return c.request(ctx, protocol.MethodAttach, protocol.AttachParams{
+		Session: c.session, Since: c.lastSeq, Create: true, Model: model,
+	})
+}
+
+// printMessages prints events and errors until the connection ends, then
+// says how to resume where it left off.
+func (c *client) printMessages(ctx context.Context, verbose bool) {
 	for {
-		var event map[string]any
-		if err := wsjson.Read(ctx, conn, &event); err != nil {
-			fmt.Fprintf(os.Stderr, "\n[disconnected: %v; resume with -since %d]\n", err, lastSeq)
+		var msg protocol.Message
+		if err := wsjson.Read(ctx, c.ws, &msg); err != nil {
+			fmt.Fprintf(os.Stderr, "\n[disconnected: %v; resume with -since %d]\n", err, c.lastSeq)
 			return
 		}
-		if seq, ok := event["seq"].(float64); ok {
-			lastSeq = int64(seq)
+
+		switch {
+		case msg.Error != nil:
+			fmt.Fprintf(os.Stderr, "[error: %s]\n", msg.Error.Message)
+
+		case msg.Method == protocol.NotifyEvent:
+			var params struct {
+				Event map[string]any `json:"event"`
+			}
+			json.Unmarshal(msg.Params, &params)
+			if seq, ok := params.Event["seq"].(float64); ok {
+				c.lastSeq = int64(seq)
+			}
+			show(params.Event, verbose)
+
+		case msg.Method == protocol.NotifyDetached:
+			var params protocol.Detached
+			json.Unmarshal(msg.Params, &params)
+			if params.Reason != protocol.DetachedFellBehind {
+				fmt.Fprintln(os.Stderr, "\n[the session was closed]")
+				return
+			}
+			if err := c.attach(ctx, ""); err != nil {
+				return
+			}
 		}
-		show(event, verbose)
+		// Other replies need no output: the events show what happened.
 	}
 }
 
 // sendTypedLines reads lines from the terminal and sends each to the
 // agent, until /quit or the end of input.
-func sendTypedLines(ctx context.Context, conn *websocket.Conn, model string) {
+func (c *client) sendTypedLines(ctx context.Context, model string) {
 	scanner := bufio.NewScanner(os.Stdin)
 	count := 0
 	for scanner.Scan() {
@@ -116,42 +184,43 @@ func sendTypedLines(ctx context.Context, conn *websocket.Conn, model string) {
 		if line == "" {
 			continue
 		}
-
 		if name, ok := strings.CutPrefix(line, "/model "); ok {
 			model = strings.TrimSpace(name)
 			fmt.Fprintf(os.Stderr, "[next message will use model %s]\n", model)
 			continue
 		}
-		if line == "/quit" {
-			conn.Close(websocket.StatusNormalClosure, "")
-			return
-		}
 
-		count++
-		msg := parseLine(line)
-		msg.ID = "c" + strconv.Itoa(count)
-		if msg.Type == "message" {
-			msg.Model = model
+		var err error
+		switch line {
+		case "/quit":
+			c.ws.Close(websocket.StatusNormalClosure, "")
+			return
+		case "/stop":
+			err = c.request(ctx, protocol.MethodInterrupt, protocol.SessionParams{Session: c.session})
+		default:
+			count++
+			mode, text := parseLine(line)
+			err = c.request(ctx, protocol.MethodSend, protocol.SendParams{
+				Session: c.session, Text: text, Mode: mode, Model: model,
+				MessageID: "c" + strconv.Itoa(count),
+			})
 		}
-		if err := wsjson.Write(ctx, conn, msg); err != nil {
+		if err != nil {
 			fail(err)
 		}
 	}
 }
 
-// parseLine turns a typed line into an input: /stop, /i text, /q text,
-// or plain text to steer.
-func parseLine(line string) input {
-	if line == "/stop" {
-		return input{Type: "interrupt"}
-	}
+// parseLine splits a typed line into a mode and the text: /i text, /q
+// text, or plain text to steer.
+func parseLine(line string) (mode, text string) {
 	if text, ok := strings.CutPrefix(line, "/i "); ok {
-		return input{Type: "message", Mode: "interrupt", Text: text}
+		return "interrupt", text
 	}
 	if text, ok := strings.CutPrefix(line, "/q "); ok {
-		return input{Type: "message", Mode: "queue", Text: text}
+		return "queue", text
 	}
-	return input{Type: "message", Mode: "steer", Text: line}
+	return "steer", line
 }
 
 // show prints one event: the model's text on stdout, everything else on
@@ -162,9 +231,6 @@ func show(event map[string]any, verbose bool) {
 		return value
 	}
 	switch s("type") {
-	case "hello":
-		fmt.Fprintf(os.Stderr, "[connected to session %s, model %s; available: %v]\n",
-			s("session"), s("model"), event["models"])
 	case "model":
 		fmt.Fprintf(os.Stderr, "\n[switched to model %s]\n", s("model"))
 	case "text_delta":

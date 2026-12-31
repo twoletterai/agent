@@ -148,6 +148,7 @@ func (s *Session) Close() {
 
 	close(s.stop)
 	<-s.done
+	s.Log.Close()
 	s.storage.close()
 }
 

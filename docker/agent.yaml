@@ -1,10 +1,12 @@
 # Config used inside the Docker image. Mount your own over
 # /etc/agent/agent.yaml to change it.
 
-# All interfaces, so the port can be published. A client token in
-# $AGENT_TOKEN is required for this.
+# All interfaces inside the container; docker-compose.yaml decides who can
+# reach the port. Clients need the token in token_file, or $AGENT_TOKEN.
+name: agent
 listen: 0.0.0.0:7700
-token_env: AGENT_TOKEN
+token_file: /data/token
+id_file: /data/id
 
 models:
   - name: opus

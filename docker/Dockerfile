@@ -54,6 +54,8 @@ WORKDIR /data
 VOLUME /data
 EXPOSE 7700
 
-# The container listens on all interfaces, so the agent refuses to start
-# without a client token in AGENT_TOKEN. It also needs ANTHROPIC_API_KEY.
+# Where agentctl finds the client token when run inside the container.
+ENV AGENT_TOKEN_FILE=/data/token
+
+# The agent needs ANTHROPIC_API_KEY.
 ENTRYPOINT ["agent", "-config", "/etc/agent/agent.yaml"]

@@ -1,0 +1,11 @@
+name: tcp
+version: 0.1.0
+description: "Example: clients connect over plain TCP, one JSON message per line"
+kind: connection
+run:
+  command: ./.venv/bin/python
+  args: ["${dir}/tcp.py"]
+setup: setup.sh
+# Settings (in agent.yaml):
+#   host: 127.0.0.1
+#   port: 7701
