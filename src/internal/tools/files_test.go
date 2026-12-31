@@ -76,3 +76,43 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestEditBlockAndProtect(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) string {
+		path := filepath.Join(dir, name)
+		os.WriteFile(path, []byte(text), 0o755)
+		return path
+	}
+	script, env, own := write("run.sh", "one two two"), write(".env", "k=v"), write("RULES.md", "be good")
+	os.Symlink(own, filepath.Join(dir, "alias"))
+
+	f, _ := NewFS([]Root{{Path: dir, Write: true}}, 1024)
+	if err := f.Block([]string{`/\.env$`}); err != nil {
+		t.Fatal(err)
+	}
+	f.Protect(own, "")
+
+	edit := func(path, old, new string) error {
+		_, err := f.editFile(context.Background(), editFileInput{Path: path, OldText: old, NewText: new})
+		return err
+	}
+	if err := edit(script, "one", "1"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(script)
+	info, _ := os.Stat(script)
+	if string(data) != "1 two two" || info.Mode().Perm() != 0o755 {
+		t.Errorf("after edit: %q %v", data, info.Mode())
+	}
+	for _, old := range []string{"two", "missing", ""} {
+		if edit(script, old, "x") == nil {
+			t.Errorf("edit of %q accepted", old)
+		}
+	}
+	for _, path := range []string{env, own, filepath.Join(dir, "alias")} {
+		if _, err := f.Resolve(path, false); err == nil {
+			t.Errorf("%s can be read", path)
+		}
+	}
+}

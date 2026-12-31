@@ -1,7 +1,7 @@
 # Copy to agent.yaml and edit. Relative paths are relative to this file.
 #
 # AGENT_* environment variables override most settings; the README lists them.
-# The file allowlist (files:) and the model list can only be set here.
+# The file and command lists and the model list can only be set here.
 
 # What people call this agent, and the computer it runs on. computer is the
 # host name unless set. Clients see both.
@@ -13,10 +13,27 @@ name: agent
 # each need their own port, and their own folder for the files below.
 listen: 127.0.0.1:7700
 
-# Made on first start: the token clients log in with (or set $AGENT_TOKEN),
-# and the agent's permanent id.
-token_file: data/token
+# The token clients log in with is $AGENT_TOKEN or, if that is not set, made on
+# first start and kept in ~/.config/agent/tokens/<name>.
+# token_file: /some/other/place
+
+# The agent's permanent id, made on first start.
 id_file: data/id
+
+# Commands the agent may run. With no lists it runs anything you could.
+# Patterns are regular expressions; docs/rules.md explains them. Test with:
+#   agent check 'some command'
+commands:
+  enabled: true
+  dir: "~"                        # where commands start
+  block: []
+#    - '\bkubectl\b.*\bsecrets?\b'
+  allow: []                       # if not empty, everything else is refused
+#    - 'git (status|log|diff)( [^>]*)?'
+
+# Rules in your own words, for the model. RULES.md beside this file is used if
+# it exists.
+# rules_file: RULES.md
 
 # Other ways for clients to connect. See docs/plugins.md.
 plugins:
@@ -58,12 +75,15 @@ memory_dir: data/memory
 # "" keeps sessions in memory only.
 sessions_dir: data/sessions
 
-# The file allowlist. Everything else on the machine is off limits.
+# Folders the file tools reach. Commands are not bound by this list.
 files:
   - path: ./data/shared
     write: true
 #  - path: /var/log
 #    write: false
+# Paths the file tools refuse even there (regular expressions).
+block_files: []
+#  - '/\.env$'
 max_read_bytes: 262144
 
 # Tool packages: each directory under dir holds a tool.yaml. Only packages

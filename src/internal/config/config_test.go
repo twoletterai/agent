@@ -146,3 +146,35 @@ func TestNames(t *testing.T) {
 		t.Error("line break in a name accepted")
 	}
 }
+
+func TestDefaultLocations(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".config", "agent")
+	if c.TokenFile != filepath.Join(dir, "tokens", "agent") || c.MemoryDir != filepath.Join(dir, "data", "memory") ||
+		c.Commands.Dir != home || !c.Commands.Enabled {
+		t.Errorf("token %s, memory %s, commands %+v", c.TokenFile, c.MemoryDir, c.Commands)
+	}
+	if _, err := Load(writeConfig(t, "name: ../x\n")); err == nil {
+		t.Error("a name with a slash was accepted")
+	}
+}
+
+func TestRulesFile(t *testing.T) {
+	p := writeConfig(t, "")
+	if c, err := Load(p); err != nil || c.Rules != "" {
+		t.Errorf("no rules file: %v", err)
+	}
+	os.WriteFile(filepath.Join(filepath.Dir(p), "RULES.md"), []byte("Never read secrets.\n"), 0o644)
+	if c, err := Load(p); err != nil || c.Rules != "Never read secrets." {
+		t.Errorf("rules beside agent.yaml: %v %v", c, err)
+	}
+	if _, err := Load(writeConfig(t, "rules_file: missing.md\n")); err == nil {
+		t.Error("missing rules_file accepted")
+	}
+}

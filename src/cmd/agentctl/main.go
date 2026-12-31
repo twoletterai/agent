@@ -26,19 +26,21 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/twoletterai/agent/src/internal/paths"
 	"github.com/twoletterai/agent/src/pkg/protocol"
 )
 
 func main() {
 	addr := flag.String("addr", "ws://127.0.0.1:7700", "agent address")
-	tokenFile := flag.String("token-file", envOr("AGENT_TOKEN_FILE", "data/token"), "file holding the client token")
+	name := flag.String("agent", envOr("AGENT_NAME", "agent"), "the agent's name, to find its token on this computer")
+	tokenFile := flag.String("token-file", os.Getenv("AGENT_TOKEN_FILE"), "file holding the client token (default: ~/.config/agent/tokens/NAME)")
 	sessionID := flag.String("session", "main", "session id (created if new)")
 	since := flag.Int64("since", 0, "replay events after this seq")
 	verbose := flag.Bool("v", false, "show full tool inputs and results")
 	model := flag.String("model", "", "model to use (default: the session's current model)")
 	flag.Parse()
 
-	token, err := readToken(*tokenFile)
+	token, err := readToken(*name, *tokenFile)
 	if err != nil {
 		fail(err)
 	}
@@ -76,14 +78,21 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
-// readToken returns $AGENT_TOKEN, or else what the token file holds.
-func readToken(file string) (string, error) {
+// readToken returns $AGENT_TOKEN, or else what the token file holds. file ""
+// means the one where the agent with this name keeps its token.
+func readToken(name, file string) (string, error) {
 	if token := os.Getenv("AGENT_TOKEN"); token != "" {
 		return token, nil
 	}
+	if file == "" {
+		var err error
+		if file, err = paths.TokenFile(name); err != nil {
+			return "", err
+		}
+	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return "", fmt.Errorf("no client token: set $AGENT_TOKEN or -token-file (%w)", err)
+		return "", fmt.Errorf("no client token: set $AGENT_TOKEN, -agent or -token-file (%w)", err)
 	}
 	return strings.TrimSpace(string(data)), nil
 }

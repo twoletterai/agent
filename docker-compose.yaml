@@ -47,6 +47,7 @@ services:
       # - ./shared:/data/shared
       # To use your own config or tool packages:
       # - ./agent.yaml:/etc/agent/agent.yaml:ro
+      # - ./RULES.md:/etc/agent/RULES.md:ro
       # - ./tools:/opt/agent/tools:ro
 
     # Hardening: the agent writes only to /data (and tools to /tmp).

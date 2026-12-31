@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/twoletterai/agent/src/internal/auth"
+	"github.com/twoletterai/agent/src/internal/command"
 	"github.com/twoletterai/agent/src/internal/config"
 	"github.com/twoletterai/agent/src/internal/llm"
 	"github.com/twoletterai/agent/src/internal/plugin"
@@ -151,6 +152,10 @@ func loadTools(ctx context.Context, cfg *config.Config, log *slog.Logger) (*tool
 		if ts.files, err = tools.NewFS(cfg.Files, cfg.MaxReadBytes); err != nil {
 			return nil, err
 		}
+		if err := ts.files.Block(cfg.BlockFiles); err != nil {
+			return nil, err
+		}
+		ts.files.Protect(cfg.Path, cfg.RulesFile, cfg.TokenFile)
 		if err := ts.registry.Add(tools.FileTools(ts.files)...); err != nil {
 			return nil, err
 		}
@@ -159,6 +164,17 @@ func loadTools(ctx context.Context, cfg *config.Config, log *slog.Logger) (*tool
 	packages, err := toolpkg.LoadAll(cfg.Tools.Dir, cfg.Tools.Enabled)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Commands.Enabled {
+		rules, err := command.NewRules(cfg.Commands.Block, cfg.Commands.Allow)
+		if err != nil {
+			return nil, err
+		}
+		runner := &command.Runner{Rules: rules, Dir: cfg.Commands.Dir, HideEnv: secretNames(cfg, packages)}
+		if err := ts.registry.Add(tools.CommandTool(runner)); err != nil {
+			return nil, err
+		}
+		log.Info("commands enabled", "block", len(cfg.Commands.Block), "allow", len(cfg.Commands.Allow))
 	}
 	for _, pkg := range packages {
 		pkgTools, err := pkg.Start(ctx, log)
@@ -174,6 +190,19 @@ func loadTools(ctx context.Context, cfg *config.Config, log *slog.Logger) (*tool
 		log.Info("tool package loaded", "package", pkg.Name, "kind", pkg.Kind, "tools", len(pkgTools))
 	}
 	return ts, nil
+}
+
+// secretNames are the environment variables commands must not see: the
+// client token, the models' keys and the tool packages' secrets.
+func secretNames(cfg *config.Config, packages []*toolpkg.Package) []string {
+	names := []string{config.EnvToken, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
+	for _, model := range cfg.Models {
+		names = append(names, model.APIKeyEnv)
+	}
+	for _, pkg := range packages {
+		names = append(names, pkg.Secrets...)
+	}
+	return names
 }
 
 // close stops the tool package processes.

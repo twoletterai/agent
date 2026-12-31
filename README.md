@@ -2,8 +2,9 @@
 
 An edge AI agent with personas, memory, etc.
 
-A single Go binary that runs on a machine. It has its own memory directory,
-access only to the files you allow, and tools that come from tool packages.
+A single Go binary that runs on a machine, or in a container. It can run
+commands there, within limits you set, has its own memory, and gets more
+tools from tool packages.
 Clients connect over WebSocket, with JSON-RPC, and can keep talking to the
 agent while it works. Each agent has a name, so you can run several, on one
 computer or many.
@@ -23,6 +24,7 @@ examples/tools/       example tool packages
 examples/plugins/     example connection plugins
   tcp/                plain TCP, in Python
 docs/protocol.md      how to write a client
+docs/rules.md         how to limit what the agent may do
 docs/plugins.md       how to write a connection plugin
 agent.example.yaml    example config
 docker/               Dockerfile and the config used in the image
@@ -39,12 +41,18 @@ ant auth login                # or: export ANTHROPIC_API_KEY=...
 ./bin/agent                   # listens on 127.0.0.1:7700
 ```
 
-On first start the agent makes a random client token in `data/token`. In
-another terminal, from the same folder (so that `agentctl` finds the token):
+In another terminal:
 
 ```bash
 ./bin/agentctl -session main
 ```
+
+**The agent can run any command you can**, unless you limit it: see
+[docs/rules.md](docs/rules.md).
+
+Clients log in with a token. Set your own in `AGENT_TOKEN`, or let the agent
+make one: it is kept in `~/.config/agent/tokens/<agent's name>`, readable only
+by you, and `agentctl` finds it there.
 
 Type a message and press Enter. While the agent is working you can keep
 typing:
@@ -80,7 +88,9 @@ docker build -f docker/Dockerfile -t twoletterai/agent .
 
 ## Configuration
 
-Settings come from `agent.yaml` (see `agent.example.yaml`). These
+Settings come from `agent.yaml` (see `agent.example.yaml`): the one in the
+current folder, or else `~/.config/agent/agent.yaml`, or the one named with
+`-config`. Relative paths in it start from its own folder. These
 environment variables override the file when set:
 
 | Variable | Setting |
@@ -89,6 +99,7 @@ environment variables override the file when set:
 | `AGENT_COMPUTER` | `computer` |
 | `AGENT_LISTEN` | `listen` |
 | `AGENT_TOKEN_FILE` | `token_file` |
+| `AGENT_RULES_FILE` | `rules_file` |
 | `AGENT_PLUGINS_DIR` | `plugins.dir` |
 | `AGENT_MODEL` | `default_model` (a model's name) |
 | `AGENT_MAX_STEPS` | `max_steps` |
@@ -100,8 +111,8 @@ environment variables override the file when set:
 | `AGENT_TOOLS_ENABLED` | `tools.enabled`, comma-separated; set but empty enables none |
 
 Paths given this way are relative to the working directory. The file
-allowlist (`files:`) and the model list (`models:`) can only be set in the
-file, so what the agent can reach stays in one reviewed place.
+and command lists and the model list can only be set in the file, so what the
+agent can reach stays in one reviewed place.
 
 Secrets never go in `agent.yaml`. The client token is `AGENT_TOKEN` or, if
 that is not set, the content of `token_file`. The Claude API key comes from
@@ -115,15 +126,23 @@ machine (by default its host name). The agent knows both, and tells clients
 when they log in, along with a permanent `id` that survives renaming.
 
 To run several agents on one computer, give each its own folder with its own
-`agent.yaml`, `name` and `listen` port. Tokens, ids, memory and sessions are
-kept in `data/` beside each `agent.yaml`, so they stay apart.
+`agent.yaml`, `name` and `listen` port, such as
+`~/.config/agent/bob/agent.yaml`. Ids, memory and sessions are kept in `data/`
+beside each `agent.yaml`, and tokens by name, so they stay apart. Then:
+
+```bash
+./bin/agent -config ~/.config/agent/bob/agent.yaml
+./bin/agentctl -agent Bob -addr ws://127.0.0.1:7701
+```
+
+Renaming an agent gives it a new token, unless you set `token_file`.
 
 ## How it fits together
 
 ```
 client ──JSON-RPC over WebSocket──▶ server ──▶ session ──▶ model (Claude API, or a local / OpenAI-compatible server)
              ▲                                       │
-connection plugin (optional)                         ├── built-in tools: files (allowlist), memory
+connection plugin (optional)                         ├── built-in tools: commands, files, memory
                                                      └── tool packages ──stdio MCP──▶ tool processes
 ```
 
@@ -158,7 +177,11 @@ connection plugin (optional)                         ├── built-in tools: f
   is kept gets what is left; it can tell because the first event's seq is
   more than `since + 1`. The conversation sent to the model
   (`history.jsonl`) is never trimmed by this.
-- **Built-in tools** (`src/internal/tools`): `list_files`, `read_file` and `write_file`
+- **Commands** (`src/internal/command`): `run_command` runs a shell command as
+  the agent's own user, after checking it against your lists. It does not get
+  the client token, API keys or tool packages' secrets in its environment.
+- **File and memory tools** (`src/internal/tools`): `list_files`, `read_file`,
+  `edit_file` and `write_file`
   only reach paths under `files:` in the config, checked after following
   symlinks, with write access per root. `memory_*` tools manage the agent's
   own notes; `MEMORY.md` is loaded into every new session.
@@ -225,7 +248,10 @@ template for wrapping an existing S3 MCP server.
 - Listens on `127.0.0.1` only. Traffic is not encrypted, so to connect from
   another computer use a VPN, an SSH tunnel or a TLS proxy.
 - Browser connections from other websites are rejected.
-- File access is limited to the allowlist, checked after following symlinks.
+- Commands are not limited by default. Block and allow lists, enforced outside
+  the model, and a rules file limit them: see [docs/rules.md](docs/rules.md).
+- The file tools reach only the folders you list, checked after following
+  symlinks. Commands are not bound by that list.
 - Tool inputs are checked against the tool's schema before a tool runs.
 
 ## Models
@@ -282,8 +308,6 @@ trained for tool calling.
   separate users or roles.
 - No way to find agents on other computers.
 - No checksums or signatures on tool packages, and no per-package network limits.
-- No approval step for dangerous tool calls (for example, overwriting a
-  file).
 - The `hostinfo` example's `disk_free` tool builds on Linux and macOS only.
 
 ## Reading the code

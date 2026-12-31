@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -21,6 +23,8 @@ type Root struct {
 // and must land inside a root; writes need a root with Write set.
 type FS struct {
 	roots   []Root // resolved, absolute
+	block   []*regexp.Regexp
+	protect []string // resolved, absolute
 	maxRead int64
 }
 
@@ -44,6 +48,36 @@ func NewFS(roots []Root, maxRead int64) (*FS, error) {
 	return f, nil
 }
 
+// Block refuses files whose real path matches one of these regular
+// expressions, even inside a root.
+func (f *FS) Block(patterns []string) error {
+	for _, pattern := range patterns {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return fmt.Errorf("block_files pattern %q: %w", pattern, err)
+		}
+		f.block = append(f.block, re)
+	}
+	return nil
+}
+
+// Protect refuses these files, even inside a root. It is for the agent's
+// own settings and token.
+func (f *FS) Protect(paths ...string) {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+		if real, err := resolveSymlinks(path); err == nil {
+			path = real
+		}
+		f.protect = append(f.protect, path)
+	}
+}
+
 // Roots returns the resolved roots.
 func (f *FS) Roots() []Root {
 	return f.roots
@@ -64,6 +98,14 @@ func (f *FS) Resolve(path string, write bool) (string, error) {
 		return "", err
 	}
 
+	if slices.Contains(f.protect, real) {
+		return "", fmt.Errorf("permission denied: %s belongs to the agent's own setup", path)
+	}
+	for _, re := range f.block {
+		if re.MatchString(real) {
+			return "", fmt.Errorf("permission denied: the owner blocks files matching %q", re)
+		}
+	}
 	for _, root := range f.roots {
 		if !isWithin(root.Path, real) {
 			continue
@@ -108,7 +150,7 @@ func isWithin(root, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// FileTools returns the list_files, read_file and write_file tools, which
+// FileTools returns the list_files, read_file, edit_file and write_file tools, which
 // can only reach the paths f allows.
 func FileTools(f *FS) []Tool {
 	allowed := f.describeRoots()
@@ -132,6 +174,19 @@ func FileTools(f *FS) []Tool {
 				Required: []string{"path"},
 			},
 			f.readFile),
+
+		newTool("edit_file",
+			"Change part of a text file: replaces old_text, which must occur exactly once, with new_text. "+
+				"Prefer this to write_file for a file that exists. Paths must be absolute.\n"+allowed,
+			Schema{
+				Properties: map[string]any{
+					"path":     stringField("Absolute file path"),
+					"old_text": stringField("The exact text to replace, with enough around it to be unique"),
+					"new_text": stringField("What to put in its place"),
+				},
+				Required: []string{"path", "old_text", "new_text"},
+			},
+			f.editFile),
 
 		newTool("write_file",
 			"Create or overwrite a text file on this machine. Parent directories are created. "+
@@ -236,6 +291,35 @@ func (f *FS) readFile(ctx context.Context, in readFileInput) (string, error) {
 			in.Offset, end, info.Size(), end)
 	}
 	return out, nil
+}
+
+type editFileInput struct {
+	Path    string `json:"path"`
+	OldText string `json:"old_text"`
+	NewText string `json:"new_text"`
+}
+
+func (f *FS) editFile(ctx context.Context, in editFileInput) (string, error) {
+	path, err := f.Resolve(in.Path, true)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	text := string(data)
+	if in.OldText == "" {
+		return "", errors.New("old_text is empty")
+	}
+	if n := strings.Count(text, in.OldText); n != 1 {
+		return "", fmt.Errorf("old_text occurs %d times in %s; it must occur exactly once", n, in.Path)
+	}
+	text = strings.Replace(text, in.OldText, in.NewText, 1)
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil { // keeps the file's mode
+		return "", err
+	}
+	return "edited " + in.Path, nil
 }
 
 type writeFileInput struct {
