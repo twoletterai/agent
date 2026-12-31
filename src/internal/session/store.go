@@ -10,10 +10,11 @@ package session
 // off the last line; loading drops it. events.jsonl is also rewritten
 // whole when the log compacts.
 //
-// history.jsonl has two kinds of line:
+// history.jsonl has three kinds of line:
 //
 //	{"append": message}   add a message
 //	{"extend": [blocks]}  add blocks to the last message (see history.go)
+//	{"replace": [messages]}  start over with these (see context.go)
 
 import (
 	"bufio"
@@ -37,6 +38,7 @@ type storage interface {
 	eventSaver
 	appendMessage(llm.Message) error
 	extendLastMessage([]llm.Block) error
+	replaceHistory([]llm.Message) error
 	setModel(name string) error
 	close()
 }
@@ -48,6 +50,7 @@ func (memoryOnly) appendEvent(Event) error             { return nil }
 func (memoryOnly) replaceEvents([]Event) error         { return nil }
 func (memoryOnly) appendMessage(llm.Message) error     { return nil }
 func (memoryOnly) extendLastMessage([]llm.Block) error { return nil }
+func (memoryOnly) replaceHistory([]llm.Message) error  { return nil }
 func (memoryOnly) setModel(string) error               { return nil }
 func (memoryOnly) close()                              {}
 
@@ -73,8 +76,9 @@ type meta struct {
 
 // historyLine is one line of history.jsonl. Exactly one field is set.
 type historyLine struct {
-	Append *llm.Message `json:"append,omitempty"`
-	Extend []llm.Block  `json:"extend,omitempty"`
+	Append  *llm.Message  `json:"append,omitempty"`
+	Extend  []llm.Block   `json:"extend,omitempty"`
+	Replace []llm.Message `json:"replace,omitempty"`
 }
 
 // List returns the ids of the saved sessions, sorted.
@@ -167,7 +171,9 @@ func readHistory(path string) ([]llm.Message, error) {
 		if err := json.Unmarshal(line, &h); err != nil {
 			return err
 		}
-		if h.Append != nil {
+		if len(h.Replace) > 0 {
+			history = h.Replace
+		} else if h.Append != nil {
 			history = append(history, *h.Append)
 		} else if len(h.Extend) > 0 && len(history) > 0 {
 			last := &history[len(history)-1]
@@ -286,6 +292,12 @@ func (d *diskSession) extendLastMessage(blocks []llm.Block) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return writeLine(d.history, historyLine{Extend: blocks})
+}
+
+func (d *diskSession) replaceHistory(msgs []llm.Message) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return writeLine(d.history, historyLine{Replace: msgs})
 }
 
 func (d *diskSession) appendEvent(e Event) error {

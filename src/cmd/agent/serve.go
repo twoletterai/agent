@@ -47,10 +47,11 @@ func serve(cfg *config.Config, log *slog.Logger) error {
 	}
 
 	agent := &session.Agent{
-		Models:    models,
-		Tools:     toolset.registry,
-		MaxSteps:  cfg.MaxSteps,
-		MaxEvents: cfg.MaxEvents,
+		Models:     models,
+		Tools:      toolset.registry,
+		MaxSteps:   cfg.MaxSteps,
+		DelegateTo: cfg.DelegateTo,
+		MaxEvents:  cfg.MaxEvents,
 		System: func() string {
 			return systemPrompt(cfg, toolset)
 		},

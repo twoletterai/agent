@@ -22,7 +22,7 @@ type Event struct {
 	Input     json.RawMessage `json:"input,omitempty"` // tool_call
 	IsError   bool            `json:"is_error,omitempty"`
 	Reason    string          `json:"reason,omitempty"` // turn_end, ack
-	Model     string          `json:"model,omitempty"`  // turn_start, model, ack
+	Model     string          `json:"model,omitempty"`  // turn_start, model, ack; tool_call, tool_result: set for a delegated task
 }
 
 // Event types.
@@ -35,6 +35,7 @@ const (
 	EvToolResult = "tool_result" // a tool finished
 	EvSteered    = "steered"     // waiting messages were handed to the model mid-turn
 	EvTurnEnd    = "turn_end"    // Reason is one of the End* constants
+	EvCompacted  = "compacted"   // older messages were summarised to make room
 	EvError      = "error"
 )
 

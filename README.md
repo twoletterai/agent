@@ -280,9 +280,54 @@ default_model: opus
 | `model` | The provider's id for the model |
 | `base_url` | API address; required for `openai`, optional for `anthropic` |
 | `api_key_env` | Environment variable holding the API key. `anthropic` defaults to `ANTHROPIC_API_KEY` or an `ant auth login` profile; local servers usually need none |
-| `max_tokens` | Cap per response (default 64000 for `anthropic`, 8192 for `openai`) |
+| `max_tokens` | Cap per response (default 64000 for `anthropic`; for `openai` 8192, or a quarter of `context_tokens` if that is less) |
+| `context_tokens` | How much the model can take in at once (default 200000 for `anthropic`, 32768 for `openai`). See [Long conversations](#long-conversations) |
+| `description` | What the model is good for, in your words. Shown to a model that may hand it tasks |
 | `effort` | `anthropic` only: `low`, `medium`, `high`, `xhigh` or `max` |
 | `refusal_fallback` | `anthropic` only, default `true`: if the model declines on policy grounds, the API retries on a fallback model in the same call (a beta) |
+
+### Local models, and handing over heavy tasks
+
+An agent can run entirely on a local model: list only that one, and nothing
+is sent to a provider. Use a model that supports tool calls.
+
+It can also work on a local model and hand heavier tasks to another one:
+
+```yaml
+models:
+  - name: local
+    provider: openai
+    model: qwen3
+    base_url: http://127.0.0.1:8080/v1
+    context_tokens: 32768
+  - name: opus
+    provider: anthropic
+    model: claude-opus-5-5
+    description: Slower and costs money. For hard bugs and large changes.
+default_model: local
+delegate_to: [opus]
+```
+
+The local model then has a `delegate_task` tool and decides when to use it.
+The other model gets the task as the local model describes it, not the
+conversation, and works on it with the same tools, command lists and
+`RULES.md`. Its answer goes back to the local model.
+
+The task, and everything the other model reads while working on it, is sent to
+that model's provider. Without `delegate_to`, nothing is handed over.
+
+### Long conversations
+
+When a conversation nears `context_tokens`, the model in use summarises the
+older part and carries on from the summary. The newest messages stay word for
+word. Clients still see the full event log, and get a `compacted` event. Very
+long tool output is shortened in the middle before the model sees it.
+
+Set `context_tokens` to what your local server was started with
+(`llama-server -c`, or Ollama's `num_ctx`, which can be small by default). If
+it is set too high, some servers silently drop the start of the conversation
+instead of reporting an error. Current Claude models take up to 1000000; the
+lower default keeps the cost of each request down.
 
 A model named in a message is used from the moment the agent reads that
 message: a steer message switches at the next checkpoint, an interrupt or
@@ -302,8 +347,7 @@ trained for tool calling.
 
 - `history.jsonl` grows with the conversation; delete old sessions with
   `session.delete`.
-- No context compaction yet, so a very long session will eventually hit the
-  context window.
+- A single message too large for the model's context is refused, not split.
 - No built-in encryption (TLS), and one token gives full access: there are no
   separate users or roles.
 - No way to find agents on other computers.

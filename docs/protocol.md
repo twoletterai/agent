@@ -90,10 +90,11 @@ arrives as events. `mode` says what happens if the agent is busy:
 | `ack` | a client's message was accepted: `text`, `reason` (the `status` above), `id` (its `message_id`), `model`. Also sent for an interrupt, with no `text` |
 | `turn_start` | the agent started working: `model` |
 | `text_delta` | a piece of its answer: `text` |
-| `tool_call` | `name`, `tool_use_id`, `input` |
-| `tool_result` | `name`, `tool_use_id`, `text` (the first 2000 bytes), `is_error` |
+| `tool_call` | `name`, `tool_use_id`, `input`; `model` if another model made the call while working on a task handed to it |
+| `tool_result` | `name`, `tool_use_id`, `text` (the first 2000 bytes), `is_error`, `model` as above |
 | `steered` | waiting messages were handed over mid-turn |
 | `model` | the session switched to `model` |
+| `compacted` | older messages were summarised to fit the context of `model`: `text` says how many |
 | `error` | `text` |
 | `turn_end` | `reason`: `done`, `interrupted`, `error`, `refusal`, `max_steps` or `restarted` |
 

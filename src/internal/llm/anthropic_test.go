@@ -70,6 +70,9 @@ func TestAnthropicRoundTrip(t *testing.T) {
 	if streamed.String() != "Reading it." || resp.StopReason != StopToolUse {
 		t.Fatalf("streamed %q, stop %q", streamed.String(), resp.StopReason)
 	}
+	if resp.Tokens != 6 {
+		t.Errorf("tokens %d", resp.Tokens)
+	}
 	uses := resp.ToolUses()
 	if len(uses) != 1 || uses[0].ToolName != "read_file" || string(uses[0].Input) != `{"path":"/x"}` {
 		t.Fatalf("tool uses %+v", uses)

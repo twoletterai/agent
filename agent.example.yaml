@@ -51,6 +51,8 @@ models:
     model: claude-opus-5-5
     effort: high                  # low | medium | high | xhigh | max
     max_tokens: 64000             # per model call
+    # context_tokens: 200000      # older messages are summarised near this size
+    # description: For hard bugs and large changes.   # see delegate_to
     # api_key_env: ANTHROPIC_API_KEY   # default; or sign in with `ant auth login`
 
   # Any server speaking OpenAI Chat Completions. Uncomment to use one.
@@ -59,9 +61,14 @@ models:
   #   model: qwen3                          # the name the server knows it by
   #   base_url: http://127.0.0.1:8080/v1    # llama-server; Ollama: http://127.0.0.1:11434/v1
   #   max_tokens: 8192
+  #   context_tokens: 32768                 # what the server was started with
   #   # api_key_env: OPENAI_API_KEY         # only if the server needs a key
 
 default_model: opus
+
+# Models that the one in use may hand a task to, e.g. a local default_model
+# that passes heavy work to opus. What they read goes to their provider.
+delegate_to: []
 max_steps: 50                     # model calls per turn
 max_events: 10000                 # events each session keeps for clients to replay
 

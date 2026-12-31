@@ -42,6 +42,10 @@ type Config struct {
 	Models       []llm.ModelConfig `yaml:"models"`
 	DefaultModel string            `yaml:"default_model"`
 
+	// DelegateTo names models that the others may hand tasks to, for
+	// example a remote one that helps a local one. Empty turns this off.
+	DelegateTo []string `yaml:"delegate_to"`
+
 	// MaxSteps caps model calls per turn.
 	MaxSteps int `yaml:"max_steps"`
 
@@ -341,6 +345,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("model %q is listed twice", model.Name)
 		}
 		names[model.Name] = true
+	}
+	for _, name := range c.DelegateTo {
+		if !names[name] {
+			return fmt.Errorf("delegate_to: %q is not one of the configured models", name)
+		}
 	}
 	if !names[c.DefaultModel] {
 		return fmt.Errorf("default model %q is not one of the configured models", c.DefaultModel)

@@ -69,12 +69,13 @@ func TestModelDefaults(t *testing.T) {
 
 func TestModelConfigErrors(t *testing.T) {
 	for name, body := range map[string]string{
-		"unknown default": "models: [{name: a, provider: anthropic, model: m}]\ndefault_model: b\n",
-		"duplicate":       "models: [{name: a, provider: anthropic, model: m}, {name: a, provider: anthropic, model: m}]\n",
-		"openai no url":   "models: [{name: a, provider: openai, model: m}]\n",
-		"bad provider":    "models: [{name: a, provider: gemini, model: m}]\n",
-		"bad effort":      "models: [{name: a, provider: anthropic, model: m, effort: huge}]\n",
-		"old model key":   "model: claude-opus-5-5\n",
+		"unknown default":  "models: [{name: a, provider: anthropic, model: m}]\ndefault_model: b\n",
+		"unknown delegate": "models: [{name: a, provider: anthropic, model: m}]\ndelegate_to: [b]\n",
+		"duplicate":        "models: [{name: a, provider: anthropic, model: m}, {name: a, provider: anthropic, model: m}]\n",
+		"openai no url":    "models: [{name: a, provider: openai, model: m}]\n",
+		"bad provider":     "models: [{name: a, provider: gemini, model: m}]\n",
+		"bad effort":       "models: [{name: a, provider: anthropic, model: m, effort: huge}]\n",
+		"old model key":    "model: claude-opus-5-5\n",
 	} {
 		if _, err := Load(writeConfig(t, body)); err == nil {
 			t.Errorf("%s: accepted", name)

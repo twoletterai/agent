@@ -251,14 +251,20 @@ func show(event map[string]any, verbose bool) {
 	case "ack":
 		fmt.Fprintf(os.Stderr, "[%s: %s]\n", s("id"), s("reason"))
 	case "tool_call":
+		by := ""
+		if m := s("model"); m != "" {
+			by = m + ": "
+		}
 		toolInput, _ := json.Marshal(event["input"])
-		fmt.Fprintf(os.Stderr, "\n[tool %s %s]\n", s("name"), clip(string(toolInput), verbose))
+		fmt.Fprintf(os.Stderr, "\n[%stool %s %s]\n", by, s("name"), clip(string(toolInput), verbose))
 	case "tool_result":
 		status := "ok"
 		if event["is_error"] == true {
 			status = "error"
 		}
 		fmt.Fprintf(os.Stderr, "[%s %s: %s]\n", s("name"), status, clip(s("text"), verbose))
+	case "compacted":
+		fmt.Fprintln(os.Stderr, "\n[older messages were summarised to make room]")
 	case "steered":
 		fmt.Fprintf(os.Stderr, "\n[handed %s to the agent]\n", s("text"))
 	default:

@@ -21,6 +21,8 @@
 //	session.go  the Session type, creating and closing one
 //	input.go    what clients send: Submit and the waiting messages
 //	turn.go     the worker: turns, steps, tool calls
+//	context.go  summarising older messages when the context fills up
+//	delegate.go handing a task to another model
 //	history.go  the conversation sent to the model
 //	log.go      the event log clients read and replay
 //	store.go    saving sessions to disk
@@ -42,7 +44,11 @@ type Agent struct {
 	Models *llm.Models
 	Tools  *tools.Registry
 
-	// MaxSteps caps the model calls in one turn.
+	// DelegateTo names the models others may hand tasks to. See
+	// DelegateTool.
+	DelegateTo []string
+
+	// MaxSteps caps the model calls in one turn, and in one delegated task.
 	MaxSteps int
 
 	// MaxEvents is how many events each session keeps for clients to
@@ -73,6 +79,7 @@ type Session struct {
 	// history is the conversation. Only the worker goroutine touches it
 	// (and Hub.Restore, before the worker starts), so it has no lock.
 	history []llm.Message
+	size    size // how large history is; see context.go
 
 	// mu guards the fields below, which Submit and the worker share.
 	mu      sync.Mutex

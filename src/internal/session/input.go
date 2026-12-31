@@ -139,7 +139,8 @@ func (s *Session) wakeWorker() {
 }
 
 // takeWaiting removes and returns the messages waiting for the model. If
-// any of them names a model, the session switches to it.
+// any of them names a model, the session switches to it. Only the worker
+// calls it.
 func (s *Session) takeWaiting() []userMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -149,6 +150,10 @@ func (s *Session) takeWaiting() []userMessage {
 	for _, m := range msgs {
 		if m.model != "" && m.model != s.model {
 			s.switchModel(m.model)
+			if len(s.agent.DelegateTo) > 0 {
+				// The new model may have other tools; see withoutOpaque.
+				s.history = withoutOpaque(s.history)
+			}
 		}
 	}
 	return msgs

@@ -97,7 +97,8 @@ func (s *Session) runTurn(ctx context.Context) {
 //
 // It returns why the turn ends, or "" if the turn goes on.
 func (s *Session) step(ctx context.Context) (endReason string) {
-	resp, err := s.callModel(ctx)
+	from := caller{model: s.Model()}
+	resp, err := s.callModel(ctx, from)
 	switch {
 	case ctx.Err() != nil:
 		// Interrupted while the model was answering. The partial answer
@@ -116,8 +117,9 @@ func (s *Session) step(ctx context.Context) (endReason string) {
 		return EndRefusal
 	}
 	s.addMessage(resp.Message)
+	s.size.measured(from.model, resp, len(s.history))
 
-	results := s.answerToolCalls(ctx, resp)
+	results := s.answerToolCalls(ctx, from, resp)
 	if ctx.Err() != nil {
 		// Interrupted while tools ran. Their results still go into the
 		// history (they say the tool was stopped), because every tool
@@ -144,20 +146,37 @@ func (s *Session) step(ctx context.Context) (endReason string) {
 
 // callModel sends the history to the session's model, streaming its text
 // to the log as it arrives.
-func (s *Session) callModel(ctx context.Context) (*llm.Response, error) {
-	model, err := s.agent.Models.Get(s.Model())
+func (s *Session) callModel(ctx context.Context, from caller) (*llm.Response, error) {
+	model, err := s.agent.Models.Get(from.model)
 	if err != nil {
 		return nil, err
 	}
 	onText := func(text string) {
 		s.emit(Event{Type: EvTextDelta, Text: text})
 	}
-	return model.Stream(ctx, s.request(), onText)
+	return s.stream(ctx, model, s.request(from), &s.size, s.replaceHistory, onText)
+}
+
+// caller is the model making tool calls.
+type caller struct {
+	model string
+	// delegated is set for a model working on a delegated task. Such a
+	// model cannot delegate further.
+	delegated bool
+}
+
+// eventModel is the Model of the caller's tool events: only set when it is
+// not the session's own model.
+func (c caller) eventModel() string {
+	if c.delegated {
+		return c.model
+	}
+	return ""
 }
 
 // answerToolCalls runs the tool calls in a model response and returns
 // their results, in the same order.
-func (s *Session) answerToolCalls(ctx context.Context, resp *llm.Response) []llm.Block {
+func (s *Session) answerToolCalls(ctx context.Context, from caller, resp *llm.Response) []llm.Block {
 	calls := resp.ToolUses()
 	if len(calls) == 0 {
 		return nil
@@ -174,30 +193,32 @@ func (s *Session) answerToolCalls(ctx context.Context, resp *llm.Response) []llm
 		return results
 	}
 
-	return s.runTools(ctx, calls)
+	return s.runTools(ctx, from, calls)
 }
 
 // runTools runs tool calls at the same time and returns their results in
 // call order.
-func (s *Session) runTools(ctx context.Context, calls []llm.Block) []llm.Block {
+func (s *Session) runTools(ctx context.Context, from caller, calls []llm.Block) []llm.Block {
 	results := make([]llm.Block, len(calls))
 	var wg sync.WaitGroup
 	for i, call := range calls {
-		s.emit(Event{Type: EvToolCall, Name: call.ToolName, ToolUseID: call.ToolUseID, Input: call.Input})
+		s.emit(Event{Type: EvToolCall, Name: call.ToolName, ToolUseID: call.ToolUseID, Input: call.Input,
+			Model: from.eventModel()})
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = s.runTool(ctx, call)
+			results[i] = s.runTool(ctx, from, call)
 		}()
 	}
 	wg.Wait()
+	s.limitResults(from.model, results)
 	return results
 }
 
 // runTool runs one tool call, adds a tool_result event and returns the
 // result for the model.
-func (s *Session) runTool(ctx context.Context, call llm.Block) llm.Block {
-	output, err := s.callTool(ctx, call.ToolName, call.Input)
+func (s *Session) runTool(ctx context.Context, from caller, call llm.Block) llm.Block {
+	output, err := s.callTool(ctx, from, call.ToolName, call.Input)
 	if ctx.Err() != nil {
 		err = errors.New("interrupted by the user before this tool finished")
 	}
@@ -213,13 +234,17 @@ func (s *Session) runTool(ctx context.Context, call llm.Block) llm.Block {
 		ToolUseID: call.ToolUseID,
 		Text:      truncate(result.Text, 2000), // the model gets it all; clients get a preview
 		IsError:   result.IsError,
+		Model:     from.eventModel(),
 	})
 	return result
 }
 
 // callTool finds a tool by name, checks the input against its schema and
 // calls it.
-func (s *Session) callTool(ctx context.Context, name string, input json.RawMessage) (string, error) {
+func (s *Session) callTool(ctx context.Context, from caller, name string, input json.RawMessage) (string, error) {
+	if name == DelegateTool && !from.delegated {
+		return s.delegate(ctx, from.model, input)
+	}
 	tool, ok := s.agent.Tools.Get(name)
 	if !ok {
 		return "", fmt.Errorf("unknown tool %q", name)

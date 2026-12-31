@@ -28,6 +28,7 @@ func TestOpenAIStream(t *testing.T) {
 			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}`,
 			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"/x\"}"}}]}}]}`,
 			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`{"choices":[],"usage":{"total_tokens":77}}`,
 			`[DONE]`,
 		} {
 			fmt.Fprintf(w, "data: %s\n\n", d)
@@ -59,6 +60,10 @@ func TestOpenAIStream(t *testing.T) {
 	resp, err := p.Stream(context.Background(), req, func(s string) { streamed.WriteString(s) })
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if resp.Tokens != 77 {
+		t.Errorf("tokens %d", resp.Tokens)
 	}
 
 	// Request translation.

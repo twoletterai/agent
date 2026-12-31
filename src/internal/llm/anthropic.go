@@ -178,6 +178,8 @@ func toAnthropicBlock(block Block) (converted anthropic.BetaContentBlockParamUni
 // fromAnthropic converts Claude's finished message.
 func fromAnthropic(msg *anthropic.BetaMessage) *Response {
 	r := &Response{Message: Message{Role: RoleAssistant}}
+	r.Tokens = int(msg.Usage.InputTokens + msg.Usage.CacheReadInputTokens +
+		msg.Usage.CacheCreationInputTokens + msg.Usage.OutputTokens)
 	for _, content := range msg.Content {
 		var block Block
 		switch v := content.AsAny().(type) {
@@ -195,7 +197,7 @@ func fromAnthropic(msg *anthropic.BetaMessage) *Response {
 	switch msg.StopReason {
 	case anthropic.BetaStopReasonToolUse:
 		r.StopReason = StopToolUse
-	case anthropic.BetaStopReasonMaxTokens:
+	case anthropic.BetaStopReasonMaxTokens, anthropic.BetaStopReasonModelContextWindowExceeded:
 		r.StopReason = StopMaxTokens
 	case anthropic.BetaStopReasonRefusal:
 		r.StopReason = StopRefusal

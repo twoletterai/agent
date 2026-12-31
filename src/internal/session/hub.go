@@ -76,7 +76,8 @@ func (h *Hub) restore(id string) (*Session, error) {
 	}
 
 	s := newSession(id, h.agent, model, disk)
-	s.history = history
+	// The system prompt and tools may have changed since; see withoutOpaque.
+	s.history = withoutOpaque(history)
 	s.Log.restore(events)
 	s.repairHistory()
 

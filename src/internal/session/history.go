@@ -19,6 +19,13 @@ func (s *Session) addMessage(m llm.Message) {
 	s.reportSaveError(s.storage.appendMessage(m))
 }
 
+// replaceHistory swaps the whole history, after older messages were
+// summarised.
+func (s *Session) replaceHistory(msgs []llm.Message) {
+	s.history = msgs
+	s.reportSaveError(s.storage.replaceHistory(msgs))
+}
+
 // addUserBlocks adds blocks to the history as user content.
 func (s *Session) addUserBlocks(blocks []llm.Block) {
 	if len(blocks) == 0 {
@@ -56,18 +63,26 @@ func (s *Session) addUserMessages(msgs []userMessage, midTurn bool) {
 
 // request builds the next model request: the system prompt, the history
 // and the tools the model may call.
-func (s *Session) request() llm.Request {
-	req := llm.Request{System: s.system, Messages: s.history}
+func (s *Session) request(from caller) llm.Request {
+	return llm.Request{System: s.system, Messages: s.history, Tools: s.toolDefs(from)}
+}
+
+// toolDefs describes the tools a model may call.
+func (s *Session) toolDefs(from caller) []llm.ToolDef {
+	var defs []llm.ToolDef
 	for _, tool := range s.agent.Tools.List() {
 		schema := tool.Schema()
-		req.Tools = append(req.Tools, llm.ToolDef{
+		defs = append(defs, llm.ToolDef{
 			Name:        tool.Name(),
 			Description: tool.Description(),
 			Properties:  schema.Properties,
 			Required:    schema.Required,
 		})
 	}
-	return req
+	if names := s.delegates(from.model); len(names) > 0 && !from.delegated {
+		defs = append(defs, s.delegateDef(names))
+	}
+	return defs
 }
 
 // repairHistory is called on a session loaded from disk. If the agent

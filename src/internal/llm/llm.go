@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // Provider names, as written in agent.yaml.
@@ -28,6 +29,9 @@ const (
 type ModelConfig struct {
 	// Name is what clients use to pick this model.
 	Name string `yaml:"name" json:"name"`
+	// Description tells other models what this one is good for, when they
+	// may delegate tasks to it.
+	Description string `yaml:"description" json:"description,omitempty"`
 	// Provider is the API to talk to: anthropic or openai.
 	Provider string `yaml:"provider" json:"provider"`
 	// Model is the provider's model id, e.g. claude-opus-5-5 or qwen3.
@@ -40,6 +44,10 @@ type ModelConfig struct {
 	APIKeyEnv string `yaml:"api_key_env" json:"-"`
 	// MaxTokens caps each response.
 	MaxTokens int64 `yaml:"max_tokens" json:"max_tokens"`
+	// ContextTokens is the size of the model's context. When a conversation
+	// nears it, older messages are summarised. For a local model, set what
+	// its server was started with.
+	ContextTokens int `yaml:"context_tokens" json:"context_tokens"`
 	// Effort (anthropic only): low, medium, high, xhigh or max.
 	Effort string `yaml:"effort" json:"effort,omitempty"`
 	// RefusalFallback (anthropic only, default on): when the model declines
@@ -54,6 +62,16 @@ func (m *ModelConfig) Validate() error {
 	}
 	if m.Model == "" {
 		return fmt.Errorf("model %s: model id is missing", m.Name)
+	}
+	if m.ContextTokens == 0 {
+		// Current Claude models have more, but long requests cost more.
+		m.ContextTokens = 200_000
+		if m.Provider == ProviderOpenAI {
+			m.ContextTokens = 32_768
+		}
+	}
+	if m.ContextTokens < 4096 {
+		return fmt.Errorf("model %s: context_tokens must be at least 4096", m.Name)
 	}
 	switch m.Provider {
 	case ProviderAnthropic:
@@ -70,7 +88,7 @@ func (m *ModelConfig) Validate() error {
 			return fmt.Errorf("model %s: provider openai needs base_url", m.Name)
 		}
 		if m.MaxTokens == 0 {
-			m.MaxTokens = 8192
+			m.MaxTokens = int64(min(8192, m.ContextTokens/4))
 		}
 		if m.Effort != "" {
 			return fmt.Errorf("model %s: effort only applies to provider anthropic", m.Name)
@@ -160,6 +178,33 @@ type Response struct {
 	Message    Message
 	StopReason string
 	Detail     string
+	// Tokens is the size of the request and the response together, or 0 if
+	// the provider did not say.
+	Tokens int
+}
+
+// IsTooLong reports whether a provider refused a request because it does
+// not fit the model's context. There is no standard error for this, so it
+// goes by the wording of the common servers.
+func IsTooLong(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	for _, phrase := range []string{
+		"prompt is too long",                 // Claude
+		"exceed context limit",               // Claude, with max_tokens
+		"context_length_exceeded",            // OpenAI
+		"maximum context length",             // OpenAI, vLLM
+		"exceeds the available context size", // llama-server
+		"exceed_context_size",                // llama-server
+		"context length",                     // Ollama, LM Studio
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // ToolUses returns the response's tool calls.

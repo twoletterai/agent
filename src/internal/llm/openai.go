@@ -53,6 +53,10 @@ type oaRequest struct {
 	Tools     []oaTool    `json:"tools,omitempty"`
 	MaxTokens int64       `json:"max_tokens"`
 	Stream    bool        `json:"stream"`
+	// Asks for the token counts, in a last chunk.
+	StreamOptions struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options"`
 }
 
 type oaMessage struct {
@@ -89,6 +93,9 @@ type oaChunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *struct {
+		TotalTokens int `json:"total_tokens"`
+	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
@@ -117,13 +124,15 @@ func (p *openAIProvider) Stream(ctx context.Context, req Request, onText func(st
 
 // newHTTPRequest builds the POST to /chat/completions.
 func (p *openAIProvider) newHTTPRequest(ctx context.Context, req Request) (*http.Request, error) {
-	body, err := json.Marshal(oaRequest{
+	wire := oaRequest{
 		Model:     p.cfg.Model,
 		Messages:  toOpenAIMessages(req),
 		Tools:     toOpenAITools(req.Tools),
 		MaxTokens: p.cfg.MaxTokens,
 		Stream:    true,
-	})
+	}
+	wire.StreamOptions.IncludeUsage = true
+	body, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err
 	}
@@ -260,9 +269,13 @@ type oaAccumulator struct {
 	text         strings.Builder
 	calls        map[int]*oaToolCall // by index: a call's pieces share it
 	finishReason string
+	tokens       int
 }
 
 func (a *oaAccumulator) add(chunk oaChunk) {
+	if chunk.Usage != nil {
+		a.tokens = chunk.Usage.TotalTokens
+	}
 	for _, choice := range chunk.Choices {
 		if choice.Delta.Content != "" {
 			a.text.WriteString(choice.Delta.Content)
@@ -296,7 +309,7 @@ func (a *oaAccumulator) addToolCallPiece(piece oaToolCall) {
 
 // response builds the finished answer.
 func (a *oaAccumulator) response() *Response {
-	r := &Response{Message: Message{Role: RoleAssistant}}
+	r := &Response{Message: Message{Role: RoleAssistant}, Tokens: a.tokens}
 	if a.text.Len() > 0 {
 		r.Message.Blocks = append(r.Message.Blocks, Block{Type: BlockText, Text: a.text.String()})
 	}
