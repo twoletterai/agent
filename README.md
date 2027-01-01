@@ -14,7 +14,8 @@ computer or many.
 ```
 src/                  the agent (one Go module)
   cmd/agent           the server
-  cmd/agentctl        a terminal client
+  cmd/agentctl        a line-by-line terminal client
+  cmd/agenttui        a full-screen terminal client with Vim keys
   internal/           sessions, built-in tools, tool package loader, server
   pkg/protocol        the messages between clients and the agent
   pkg/mcp             minimal MCP client and server, for Go tool packages
@@ -34,7 +35,7 @@ docker-compose.yaml   how to run it with Docker Compose
 ## Quick start
 
 ```bash
-make all                      # builds bin/agent, bin/agentctl and the example tools
+make all                      # builds bin/agent, its two clients and the example tools
 cp agent.example.yaml agent.yaml
 mkdir -p data/shared
 ant auth login                # or: export ANTHROPIC_API_KEY=...
@@ -63,6 +64,31 @@ typing:
 | `/i text`     | **interrupt**: stop now, then handle this instead |
 | `/q text`     | **queue**: handle after the current task, as its own turn |
 | `/stop`       | interrupt with no new message |
+
+## Full-screen client, also from another computer
+
+`agenttui` shows one agent's sessions and sends it messages. The agent does
+all the work on its own machine, so `agenttui` can run anywhere. From another
+computer, go through SSH:
+
+```bash
+make build                                 # on that computer; needs Go
+./bin/agenttui -ssh me@mac-mini -agent Bob
+```
+
+It uses your `ssh` program, so your keys and `~/.ssh/config` apply. It reads
+the agent's token over SSH too, unless `AGENT_TOKEN` is set, and the agent can
+keep listening on `127.0.0.1`. On a Mac, turn on System Settings > General >
+Sharing > Remote Login first. Use an SSH key: with a password it asks twice
+at the start, and cannot reconnect by itself.
+
+It starts in normal mode. `i` writes a message, `Enter` sends it, `Esc` goes
+back to normal mode, `Space` `w` and an arrow moves between panes, `Ctrl+C`
+stops the agent's work, `:help` lists the rest and `:q` quits. Quitting, or
+losing the connection, does not stop the agent.
+
+`-addr ws://host:port` connects directly instead. That sends the token and
+everything else unencrypted, so only use it inside a VPN.
 
 ## Docker
 

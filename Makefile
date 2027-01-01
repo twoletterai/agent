@@ -6,10 +6,11 @@ BIN    := $(CURDIR)/bin
 
 all: build examples
 
-# The agent and its terminal client, from src/.
+# The agent and its terminal clients, from src/.
 build:
 	cd src && go build -o $(BIN)/agent ./cmd/agent
 	cd src && go build -o $(BIN)/agentctl ./cmd/agentctl
+	cd src && go build -o $(BIN)/agenttui ./cmd/agenttui
 
 # Example tool packages are built to examples/tools/<name>/bin/<os>-<arch>/<name>.
 examples:
