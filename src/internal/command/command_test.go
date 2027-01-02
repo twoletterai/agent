@@ -98,22 +98,18 @@ func runner(t *testing.T, block ...string) *Runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// pwd prints the real path, and on a Mac the temporary folder is a symlink.
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &Runner{Rules: rules, Dir: dir, HideEnv: []string{"MY_SECRET"}}
+	return &Runner{Rules: rules, Dir: t.TempDir(), HideEnv: []string{"MY_SECRET"}}
 }
 
 func TestRun(t *testing.T) {
 	t.Setenv("MY_SECRET", "hunter2")
 	t.Setenv("OTHER", "yes")
 	r := runner(t, "forbidden")
+	os.WriteFile(filepath.Join(r.Dir, "here"), nil, 0o600)
 	for line, want := range map[string]string{
 		"echo out; echo err >&2; exit 3":  "out\nerr\n[exit code 3]",
 		"echo [$MY_SECRET] $OTHER":        "[] yes\n[exit code 0]",
-		"pwd":                             r.Dir + "\n[exit code 0]",
+		"ls":                              "here\n[exit code 0]",
 		"sleep 30 >/dev/null 2>&1 & echo": "\n[exit code 0]",
 	} {
 		if got, err := r.Run(context.Background(), line, "", time.Minute); err != nil || got != want {

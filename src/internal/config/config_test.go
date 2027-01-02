@@ -152,6 +152,7 @@ func TestDefaultLocations(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows
 	c, err := Load("")
 	if err != nil {
 		t.Fatal(err)

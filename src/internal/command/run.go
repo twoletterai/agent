@@ -47,11 +47,10 @@ func (r *Runner) Run(ctx context.Context, line, dir string, timeout time.Duratio
 	cmd.Env = r.environment()
 	output := &limitedBuffer{}
 	cmd.Stdout, cmd.Stderr = output, output
-	killWholeGroup(cmd)
 	// A program left running in the background may hold the output open.
 	cmd.WaitDelay = time.Second
 
-	err = cmd.Run()
+	err = runGroup(cmd)
 	var exit *exec.ExitError
 	switch {
 	case ctx.Err() == context.DeadlineExceeded:
