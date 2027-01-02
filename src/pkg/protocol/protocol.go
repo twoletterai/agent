@@ -19,6 +19,7 @@ const (
 	MethodDetach    = "session.detach"
 	MethodSend      = "session.send"
 	MethodInterrupt = "session.interrupt"
+	MethodSearch    = "history.search"
 )
 
 // Notifications the agent sends.
@@ -129,6 +130,28 @@ type SendParams struct {
 type SendResult struct {
 	Status string `json:"status"` // starting, at_checkpoint, interrupting, queued or idle
 	Seq    int64  `json:"seq"`    // the seq of the ack event
+}
+
+// SearchParams are the params of history.search.
+type SearchParams struct {
+	Text    string `json:"text"`
+	Session string `json:"session,omitempty"` // default: all sessions
+	Limit   int    `json:"limit,omitempty"`   // default 20, at most 100
+}
+
+// SearchResult is the result of history.search.
+type SearchResult struct {
+	Matches []SearchMatch `json:"matches"`
+	More    bool          `json:"more"` // there were more matches than the limit
+}
+
+// SearchMatch is one place where the text was found.
+type SearchMatch struct {
+	Session string `json:"session"`
+	Line    int    `json:"line"`           // the line of the session's history.jsonl, from 1
+	From    string `json:"from"`           // user, agent, tool_call or tool_result
+	Tool    string `json:"tool,omitempty"` // the tool's name, for the last two
+	Text    string `json:"text"`           // the match and some text around it
 }
 
 // Detached are the params of session.detached.

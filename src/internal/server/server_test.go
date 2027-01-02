@@ -39,7 +39,11 @@ func start(t *testing.T) (url string, stop func()) {
 	t.Helper()
 	models := llm.NewModelsFrom("fake", &llm.Model{ModelConfig: llm.ModelConfig{Name: "fake"}, Provider: echoModel{}})
 	agent := &session.Agent{Models: models, Tools: tools.NewRegistry(), MaxSteps: 5, System: func() string { return "" }}
-	hub := session.NewHub(agent, nil)
+	store, err := session.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := session.NewHub(agent, store)
 	token, _ := auth.NewToken("secret")
 	s := &Server{
 		Agent: protocol.Agent{ID: "1", Name: "Bob", Computer: "Mac Mini"},
@@ -267,4 +271,24 @@ func TestStopEndsConnections(t *testing.T) {
 		}
 	}
 	t.Error("still connected")
+}
+
+func TestSearchHistory(t *testing.T) {
+	url, _ := start(t)
+	c := login(t, url)
+	c.ok(`{"jsonrpc":"2.0","id":1,"method":"session.attach","params":{"session":"s","create":true}}`)
+	c.ok(`{"jsonrpc":"2.0","id":2,"method":"session.send","params":{"session":"s","text":"find the Blue Heron"}}`)
+	c.until("turn_end")
+
+	got := c.ok(`{"jsonrpc":"2.0","id":3,"method":"history.search","params":{"text":"blue heron"}}`)
+	if want := `{"matches":[{"session":"s","line":1,"from":"user","text":"find the Blue Heron"}],"more":false}`; got != want {
+		t.Errorf("got %s", got)
+	}
+	got = c.ok(`{"jsonrpc":"2.0","id":4,"method":"history.search","params":{"text":"absent"}}`)
+	if want := `{"matches":[],"more":false}`; got != want {
+		t.Errorf("got %s", got)
+	}
+	if e := c.reply(`{"jsonrpc":"2.0","id":5,"method":"history.search","params":{"text":""}}`).Error; e == nil || e.Code != protocol.CodeInvalidParams {
+		t.Errorf("empty text: %+v", e)
+	}
 }

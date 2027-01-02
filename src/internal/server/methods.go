@@ -39,6 +39,8 @@ func (c *conn) call(method string, params json.RawMessage) (result any, after fu
 		result, err = c.send(params)
 	case protocol.MethodInterrupt:
 		result, err = c.interrupt(params)
+	case protocol.MethodSearch:
+		result, err = c.searchHistory(params)
 	default:
 		err = &protocol.Error{Code: protocol.CodeMethodNotFound, Message: "unknown method " + method}
 	}
@@ -202,6 +204,25 @@ func (c *conn) interrupt(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return c.submit(p.Session, session.Input{Type: session.InputInterrupt})
+}
+
+func (c *conn) searchHistory(params json.RawMessage) (any, error) {
+	var p protocol.SearchParams
+	if err := decodeParams(params, &p); err != nil {
+		return nil, err
+	}
+	matches, more, err := c.server.Hub.Search(c.ctx, session.Query{Text: p.Text, Session: p.Session, Limit: p.Limit})
+	if errors.Is(err, session.ErrBadQuery) {
+		return nil, invalidParams(err.Error())
+	}
+	if err != nil {
+		return nil, err
+	}
+	result := protocol.SearchResult{Matches: []protocol.SearchMatch{}, More: more}
+	for _, m := range matches {
+		result.Matches = append(result.Matches, protocol.SearchMatch(m))
+	}
+	return result, nil
 }
 
 // submit passes an input to a session that exists.

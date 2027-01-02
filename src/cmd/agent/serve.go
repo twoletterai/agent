@@ -225,6 +225,9 @@ func openSessions(cfg *config.Config, agent *session.Agent, log *slog.Logger) (*
 	if err != nil {
 		return nil, err
 	}
+	if err := agent.Tools.Add(session.NewSearchTool(store)); err != nil {
+		return nil, err
+	}
 	hub := session.NewHub(agent, store)
 	restored, errs := hub.Restore()
 	for _, err := range errs {

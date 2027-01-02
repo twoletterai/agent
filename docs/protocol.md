@@ -51,6 +51,7 @@ complete client.
 | `session.detach` | `session` | `{}` |
 | `session.send` | `session`, `text`, `mode?`, `model?`, `message_id?` | `status`, `seq` |
 | `session.interrupt` | `session` | `status`, `seq` |
+| `history.search` | `text`, `session?`, `limit?` | `matches`, `more` |
 
 **The agent's identity.** `name` is what people call the agent and
 `computer` what they call its machine; both can be changed in its config.
@@ -79,6 +80,16 @@ arrives as events. `mode` says what happens if the agent is busy:
 
 **session.interrupt** stops the current turn. `status` is `interrupting`, or
 `idle` if there was nothing to stop.
+
+**history.search** finds a word or phrase in the saved conversations: messages,
+tool inputs and tool output, also those since summarised for the model.
+Upper and lower case are the same, and so are spaces and line breaks.
+`session` limits it to one session; `limit` is 20 unless you set it, at most
+100. The session used last comes first, and within one the newest match. `more`
+says there were more. Each match has `session`, `line` (the line of that
+session's `history.jsonl`), `from` (`user`, `agent`, `tool_call` or
+`tool_result`), `tool` for the last two, and `text`: the match with some text
+around it. It is an error if the agent does not save its sessions.
 
 ## Notifications
 

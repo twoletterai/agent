@@ -168,6 +168,10 @@ connection plugin (optional)                         ├── built-in tools: c
   that were queued but not yet started are not saved. Files are created
   with mode 0600 in a 0700 folder. `sessions_dir: ""` keeps sessions in
   memory only.
+- **Searching old conversations** (`src/internal/session/search.go`): the agent
+  has a `history_search` tool that finds a phrase in every saved session, and
+  clients have the `history.search` method. So what was said in one session
+  can come up in another; delete a session to remove it from both.
 - **Event log size** (`max_events`, default 10000): each session keeps at
   least that many events and at most twice that. When it reaches twice,
   it compacts: in finished turns, each run of `text_delta` events becomes
