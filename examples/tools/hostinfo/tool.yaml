@@ -1,0 +1,7 @@
+name: hostinfo
+version: 0.1.0
+description: Example tool package - facts about this machine
+kind: mcp
+run:
+  # Built by `make examples`. ${dir}, ${os} and ${arch} are filled in by the agent.
+  command: ./bin/${os}-${arch}/hostinfo

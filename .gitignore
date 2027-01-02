@@ -1,0 +1,6 @@
+/bin/
+/examples/tools/*/bin/
+__pycache__/
+/data/
+/agent.yaml
+/examples/plugins/*/.venv/

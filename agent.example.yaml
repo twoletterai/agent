@@ -1,0 +1,101 @@
+# Copy to agent.yaml and edit. Relative paths are relative to this file.
+#
+# AGENT_* environment variables override most settings; the README lists them.
+# The file and command lists and the model list can only be set here.
+
+# What people call this agent, and the computer it runs on. computer is the
+# host name unless set. Clients see both.
+name: agent
+# computer: Mac Mini
+
+# Where clients connect. Local only by default. Traffic is not encrypted, so
+# do not put this on an untrusted network. Several agents on one computer
+# each need their own port, and their own folder for the files below.
+listen: 127.0.0.1:7700
+
+# The token clients log in with is $AGENT_TOKEN or, if that is not set, made on
+# first start and kept in ~/.config/agent/tokens/<name>.
+# token_file: /some/other/place
+
+# The agent's permanent id, made on first start.
+id_file: data/id
+
+# Commands the agent may run. With no lists it runs anything you could.
+# Patterns are regular expressions; docs/rules.md explains them. Test with:
+#   agent check 'some command'
+commands:
+  enabled: true
+  dir: "~"                        # where commands start
+  block: []
+#    - '\bkubectl\b.*\bsecrets?\b'
+  allow: []                       # if not empty, everything else is refused
+#    - 'git (status|log|diff)( [^>]*)?'
+
+# Rules in your own words, for the model. RULES.md beside this file is used if
+# it exists.
+# rules_file: RULES.md
+
+# Other ways for clients to connect. See docs/plugins.md.
+plugins:
+  dir: examples/plugins
+  enabled: []
+#    - name: tcp                  # first run: agent plugin setup tcp
+#      settings: {port: 7701}
+
+# Models this agent may use. A client picks one by name, per session or
+# per message; otherwise default_model is used. API keys come from the
+# environment, never from this file.
+models:
+  - name: opus
+    provider: anthropic           # Claude, through the Anthropic API
+    model: claude-opus-5-5
+    effort: high                  # low | medium | high | xhigh | max
+    max_tokens: 64000             # per model call
+    # context_tokens: 200000      # older messages are summarised near this size
+    # description: For hard bugs and large changes.   # see delegate_to
+    # api_key_env: ANTHROPIC_API_KEY   # default; or sign in with `ant auth login`
+
+  # Any server speaking OpenAI Chat Completions. Uncomment to use one.
+  # - name: local
+  #   provider: openai
+  #   model: qwen3                          # the name the server knows it by
+  #   base_url: http://127.0.0.1:8080/v1    # llama-server; Ollama: http://127.0.0.1:11434/v1
+  #   max_tokens: 8192
+  #   context_tokens: 32768                 # what the server was started with
+  #   # api_key_env: OPENAI_API_KEY         # only if the server needs a key
+
+default_model: opus
+
+# Models that the one in use may hand a task to, e.g. a local default_model
+# that passes heavy work to opus. What they read goes to their provider.
+delegate_to: []
+max_steps: 50                     # model calls per turn
+max_events: 10000                 # events each session keeps for clients to replay
+
+# Extra instructions added to the system prompt.
+system_prompt: ""
+
+# The agent's own notes. MEMORY.md here is loaded into every new session.
+memory_dir: data/memory
+
+# Saved sessions (history and event log), restored when the agent restarts.
+# "" keeps sessions in memory only.
+sessions_dir: data/sessions
+
+# Folders the file tools reach. Commands are not bound by this list.
+files:
+  - path: ./data/shared
+    write: true
+#  - path: /var/log
+#    write: false
+# Paths the file tools refuse even there (regular expressions).
+block_files: []
+#  - '/\.env$'
+max_read_bytes: 262144
+
+# Tool packages: each directory under dir holds a tool.yaml. Only packages
+# named in enabled run, so adding a folder never runs code by itself.
+tools:
+  dir: examples/tools
+  enabled:
+    - hostinfo
