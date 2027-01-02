@@ -5,6 +5,7 @@
 //	agent [-config agent.yaml] tool setup NAME     show and run a tool package's setup script
 //	agent [-config agent.yaml] plugin list|setup   the same for plugins
 //	agent [-config agent.yaml] check 'COMMAND'     say whether the command lists let COMMAND run
+//	agent -version                                 print the version
 //
 // Without -config it uses agent.yaml in the current folder, or else the one
 // in ~/.config/agent, or else the defaults.
@@ -23,9 +24,17 @@ import (
 	"github.com/twoletterai/agent/src/internal/paths"
 )
 
+// version is set when a release is built (scripts/build.sh).
+var version = "dev"
+
 func main() {
 	configPath := flag.String("config", "", "path to agent.yaml (default: ./agent.yaml, then ~/.config/agent/agent.yaml)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("agent", version)
+		return
+	}
 	if *configPath == "" {
 		*configPath = findConfig()
 	}

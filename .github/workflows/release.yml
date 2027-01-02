@@ -1,0 +1,85 @@
+# Builds the agent for Linux, macOS and Windows.
+#   a tag such as v1.2.0    a release, also without the v (v1.2.0-rc1: a prerelease)
+#   a push to dev           the prerelease "dev-latest", replaced each time
+#   a pull request          only a build, kept with the run
+name: Release
+
+on:
+  push:
+    tags: ["v*", "[0-9]*"]
+    branches: [dev]
+  pull_request:
+
+env:
+  # The tag to release, or empty.
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/test.yml
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - name: Build
+        run: |
+          scripts/build.sh "${TAG:-dev-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: agent
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: agent
+          path: dist
+      - name: Publish the release
+        if: env.TAG != ''
+        run: |
+          case "$TAG" in
+            *-*) kind=--prerelease ;;
+            *) kind=--latest ;;
+          esac
+          # It exists already when this is run again.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --generate-notes "$kind"
+          fi
+      - name: Publish the dev release
+        if: github.ref == 'refs/heads/dev'
+        run: |
+          # Not a tag called dev: git could not tell it from the branch.
+          tag=dev-latest
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=true ||
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+          notes="The latest build of the dev branch, from $GITHUB_SHA. It is replaced with every push."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --prerelease --title "Development build" --notes "$notes"
+          else
+            gh release create "$tag" dist/* --verify-tag --prerelease --title "Development build" --notes "$notes"
+          fi
