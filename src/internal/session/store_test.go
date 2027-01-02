@@ -217,10 +217,11 @@ func TestEventFileStaysBounded(t *testing.T) {
 	}
 
 	// What is on disk is what a restarted agent replays.
-	_, _, saved, err := store.load("cap")
+	again, _, saved, err := store.load("cap")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer again.close()
 	l2 := NewLog(100)
 	l2.restore(saved)
 	if !reflect.DeepEqual(eventKeys(l2.Since(0)), eventKeys(l.Since(0))) {
