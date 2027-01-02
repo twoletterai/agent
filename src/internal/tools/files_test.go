@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -102,7 +103,7 @@ func TestEditBlockAndProtect(t *testing.T) {
 	}
 	data, _ := os.ReadFile(script)
 	info, _ := os.Stat(script)
-	if string(data) != "1 two two" || info.Mode().Perm() != 0o755 {
+	if string(data) != "1 two two" || runtime.GOOS != "windows" && info.Mode().Perm() != 0o755 {
 		t.Errorf("after edit: %q %v", data, info.Mode())
 	}
 	for _, old := range []string{"two", "missing", ""} {

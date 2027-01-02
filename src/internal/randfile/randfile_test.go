@@ -3,6 +3,7 @@ package randfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -12,7 +13,7 @@ func TestLoadOrCreate(t *testing.T) {
 	if err != nil || !created || len(first) != 64 {
 		t.Fatalf("%q %v %v", first, created, err)
 	}
-	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+	if info, _ := os.Stat(path); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", info.Mode())
 	}
 	if again, created, err := LoadOrCreate(path, 32); again != first || created || err != nil {

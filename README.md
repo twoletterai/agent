@@ -31,7 +31,37 @@ docker/               Dockerfile and the config used in the image
 docker-compose.yaml   how to run it with Docker Compose
 ```
 
-## Quick start
+## Install
+
+Take the program for your system from the
+[latest release](https://github.com/twoletterai/agent/releases/latest), or
+from the [development build](https://github.com/twoletterai/agent/releases/tag/dev-latest)
+of the `dev` branch.
+
+| System | File |
+|---|---|
+| Mac with Apple silicon | `agent-darwin-arm64` |
+| Mac with Intel | `agent-darwin-amd64` |
+| Linux | `agent-linux-amd64`, `agent-linux-arm64` |
+| Windows | `agent-windows-amd64.exe`, `agent-windows-arm64.exe` |
+
+On a Mac or Linux, make it executable and put it on your `PATH`:
+
+```bash
+curl -fLo agent https://github.com/twoletterai/agent/releases/latest/download/agent-linux-amd64
+chmod +x agent
+sudo mv agent /usr/local/bin/
+```
+
+The programs are not signed. If a Mac refuses to open one that a browser
+downloaded, run `xattr -d com.apple.quarantine agent`. On Windows, the agent
+needs `bash` or `sh` on the `PATH` to run commands, such as Git's.
+
+It starts without a config file. To choose models or set limits, write
+`~/.config/agent/agent.yaml`, starting from
+[agent.example.yaml](agent.example.yaml).
+
+## Quick start, from source
 
 ```bash
 make all                      # builds bin/agent, bin/agentctl and the example tools
@@ -373,5 +403,16 @@ Start with these, in order:
 ## Development
 
 ```bash
-make test        # go test -race ./... in src/
+make test                # go test -race ./... in src/
+scripts/build.sh test    # all systems, into dist/
 ```
+
+To publish a release, push a tag; the rest is automatic:
+
+```bash
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+The `v` is optional. A tag with a `-`, such as `v1.2.0-rc1`, becomes a
+prerelease. Every push to `dev` replaces the development build.

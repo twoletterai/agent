@@ -317,20 +317,19 @@ func (d *diskSession) replaceEvents(events []Event) error {
 		os.Remove(path + ".tmp")
 		return err
 	}
-	if err := os.Rename(path+".tmp", path); err != nil {
-		os.Remove(path + ".tmp")
-		return err
-	}
-
-	// The open file still points at the old events.jsonl, which the
-	// rename removed. Switch to the new one.
-	newFile, err := openForAppend(path)
-	if err != nil {
-		return err
-	}
+	// Windows cannot replace a file that is open.
 	d.events.Close()
-	d.events = newFile
-	return nil
+	renameErr := os.Rename(path+".tmp", path)
+	if renameErr != nil {
+		os.Remove(path + ".tmp")
+	}
+	// Open the new file, or the old one again if the rename failed.
+	file, err := openForAppend(path)
+	if err != nil {
+		return errors.Join(renameErr, err)
+	}
+	d.events = file
+	return renameErr
 }
 
 // writeEventsFile writes events to a new file at path and flushes it to

@@ -49,7 +49,7 @@ func NewFS(roots []Root, maxRead int64) (*FS, error) {
 }
 
 // Block refuses files whose real path matches one of these regular
-// expressions, even inside a root.
+// expressions, even inside a root. On Windows, / in a pattern matches \ too.
 func (f *FS) Block(patterns []string) error {
 	for _, pattern := range patterns {
 		re, err := regexp.Compile(pattern)
@@ -102,7 +102,7 @@ func (f *FS) Resolve(path string, write bool) (string, error) {
 		return "", fmt.Errorf("permission denied: %s belongs to the agent's own setup", path)
 	}
 	for _, re := range f.block {
-		if re.MatchString(real) {
+		if re.MatchString(real) || re.MatchString(filepath.ToSlash(real)) {
 			return "", fmt.Errorf("permission denied: the owner blocks files matching %q", re)
 		}
 	}
