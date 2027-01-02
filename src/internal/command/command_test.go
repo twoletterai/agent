@@ -98,7 +98,12 @@ func runner(t *testing.T, block ...string) *Runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Runner{Rules: rules, Dir: t.TempDir(), HideEnv: []string{"MY_SECRET"}}
+	// pwd prints the real path, and on a Mac the temporary folder is a symlink.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Runner{Rules: rules, Dir: dir, HideEnv: []string{"MY_SECRET"}}
 }
 
 func TestRun(t *testing.T) {

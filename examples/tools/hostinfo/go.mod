@@ -1,6 +1,6 @@
 module github.com/twoletterai/agent/examples/tools/hostinfo
 
-go 1.26
+go 1.26.0
 
 require github.com/twoletterai/agent/src v0.0.0
 

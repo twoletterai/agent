@@ -16,8 +16,9 @@ RUN cd src && go mod download
 COPY src/ src/
 COPY examples/ examples/
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# Docker sets these to the platform being built. A default here would win over that.
+ARG TARGETOS
+ARG TARGETARCH
 ENV CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH}
 
 RUN cd src \
